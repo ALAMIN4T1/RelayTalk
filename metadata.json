@@ -1,0 +1,6 @@
+{
+  "name": "RelayTalk",
+  "description": "Real-time digital walkie-talkie with offline Bluetooth/Wi-Fi relay, automatic internet bridging, private calling, live team map, chat, and photo sharing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

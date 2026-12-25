@@ -1,0 +1,270 @@
+package com.example.core
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+enum class PacketType(val wire: String) {
+    VOICE("voice"),
+    VOICE_LIVE("voice_live"),
+    PRESENCE("presence"),
+    PROFILE("profile"),
+    CHAT("chat"),
+    PHOTO("photo"),
+    CALL_PING("call_ping");
+
+    companion object {
+        fun fromWire(value: String): PacketType =
+            entries.firstOrNull { it.wire == value } ?: VOICE
+    }
+}
+
+enum class ConnectionBadge {
+    DIRECT_MESH,
+    MESH_RELAY,
+    BRIDGED,
+    INTERNET,
+    OFFLINE
+}
+
+data class LocationFix(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Float,
+    val timestampMs: Long
+)
+
+object GeoUtils {
+    private const val EARTH_RADIUS_M = 6_371_000.0
+
+    fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) * sin(dLon / 2)
+        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+        return EARTH_RADIUS_M * c
+    }
+
+    fun formatDistance(meters: Double): String {
+        return when {
+            meters < 10.0 -> "${meters.toInt().coerceAtLeast(1)} m"
+            meters < 1000.0 -> "${meters.toInt()} m"
+            meters < 10_000.0 -> String.format(java.util.Locale.US, "%.1f km", meters / 1000.0)
+            else -> "${(meters / 1000.0).toInt()} km"
+        }
+    }
+}
+
+data class RelayEnvelope(
+    val msgId: String,
+    val type: PacketType,
+    val senderId: String,
+    val senderName: String,
+    val recipientId: String = "", // "" = team broadcast, non-empty = private 1-to-1
+    val timestampMs: Long,
+    val ttl: Int,
+    val maxTtl: Int = DEFAULT_TTL,
+    val sampleRate: Int = DEFAULT_SAMPLE_RATE,
+    val durationMs: Long = 0L,
+    val routeTrail: List<String> = emptyList(),
+    val encryptedPayloadB64: String,
+    val hasInternet: Boolean = false,
+    val nearbyCount: Int = 0,
+    val streamId: String = "",
+    val seq: Int = 0,
+    val isFinal: Boolean = false
+) {
+    val hops: Int get() = (routeTrail.size - 1).coerceAtLeast(0)
+    val isPrivate: Boolean get() = recipientId.isNotBlank()
+
+    fun toJsonBytes(): ByteArray {
+        val obj = JSONObject().apply {
+            put("v", 4)
+            put("id", msgId)
+            put("t", type.wire)
+            put("sid", senderId)
+            put("sn", senderName)
+            if (recipientId.isNotBlank()) put("rid", recipientId)
+            put("ts", timestampMs)
+            put("ttl", ttl)
+            put("mttl", maxTtl)
+            put("sr", sampleRate)
+            put("dur", durationMs)
+            put("inet", hasInternet)
+            put("nc", nearbyCount)
+            if (streamId.isNotBlank()) {
+                put("stm", streamId)
+                put("seq", seq)
+                put("fin", isFinal)
+            }
+            put("rt", JSONArray(routeTrail))
+            put("p", encryptedPayloadB64)
+        }
+        return obj.toString().toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun encryptedBytes(): ByteArray = Base64.decode(encryptedPayloadB64, Base64.NO_WRAP)
+
+    companion object {
+        const val DEFAULT_TTL = 7
+        const val DEFAULT_SAMPLE_RATE = 8000
+
+        fun fromJsonBytes(bytes: ByteArray): RelayEnvelope? {
+            return try {
+                val obj = JSONObject(String(bytes, StandardCharsets.UTF_8))
+                val trailArray = obj.optJSONArray("rt")
+                val trail = buildList {
+                    if (trailArray != null) {
+                        for (i in 0 until trailArray.length()) {
+                            add(trailArray.optString(i))
+                        }
+                    }
+                }
+                RelayEnvelope(
+                    msgId = obj.getString("id"),
+                    type = PacketType.fromWire(obj.optString("t", "voice")),
+                    senderId = obj.getString("sid"),
+                    senderName = obj.optString("sn", "Teammate"),
+                    recipientId = obj.optString("rid", ""),
+                    timestampMs = obj.optLong("ts", System.currentTimeMillis()),
+                    ttl = obj.optInt("ttl", DEFAULT_TTL),
+                    maxTtl = obj.optInt("mttl", DEFAULT_TTL),
+                    sampleRate = obj.optInt("sr", DEFAULT_SAMPLE_RATE),
+                    durationMs = obj.optLong("dur", 0L),
+                    routeTrail = trail,
+                    encryptedPayloadB64 = obj.optString("p", ""),
+                    hasInternet = obj.optBoolean("inet", false),
+                    nearbyCount = obj.optInt("nc", 0),
+                    streamId = obj.optString("stm", ""),
+                    seq = obj.optInt("seq", 0),
+                    isFinal = obj.optBoolean("fin", false)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+data class IncomingCallAlert(
+    val id: String,
+    val callerId: String,
+    val callerName: String,
+    val timestampMs: Long,
+    val routeSummary: String
+)
+
+enum class InternetState {
+    OFF,
+    CONNECTING,
+    ONLINE,
+    ERROR
+}
+
+enum class MeshState {
+    OFF,
+    UNAVAILABLE,
+    NEEDS_PERMISSION,
+    NEEDS_RADIOS,
+    SCANNING,
+    CONNECTED
+}
+
+data class PeerInfo(
+    val nodeId: String,
+    val displayName: String,
+    val role: String = "",
+    val statusNote: String = "Available",
+    val phoneNumber: String = "",
+    val avatarBase64: String = "",
+    val viaMesh: Boolean = false,
+    val viaInternet: Boolean = false,
+    val lastSeenMs: Long = 0L,
+    val hopsAway: Int = 1,
+    val isDirectMesh: Boolean = false,
+    val peerHasInternet: Boolean = false,
+    val peerNearbyCount: Int = 0,
+    val bridgeGatewayName: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val locationAccuracy: Float? = null,
+    val locationUpdatedMs: Long? = null,
+    val isOnline: Boolean = true
+) {
+    val hasLocation: Boolean get() = latitude != null && longitude != null
+
+    val connectionBadge: ConnectionBadge
+        get() = when {
+            !isOnline -> ConnectionBadge.OFFLINE
+            isDirectMesh && peerHasInternet -> ConnectionBadge.BRIDGED
+            isDirectMesh -> ConnectionBadge.DIRECT_MESH
+            viaInternet && !peerHasInternet && bridgeGatewayName.isNotBlank() -> ConnectionBadge.BRIDGED
+            viaMesh && hopsAway > 1 -> ConnectionBadge.MESH_RELAY
+            viaInternet -> ConnectionBadge.INTERNET
+            viaMesh -> ConnectionBadge.DIRECT_MESH
+            else -> ConnectionBadge.OFFLINE
+        }
+}
+
+data class ReadinessIssue(
+    val id: String,
+    val title: String,
+    val explanation: String,
+    val actionLabel: String,
+    val actionType: ReadinessAction
+)
+
+enum class ReadinessAction {
+    REQUEST_PERMISSIONS,
+    ENABLE_BLUETOOTH,
+    ENABLE_WIFI,
+    ENABLE_LOCATION
+}
+
+data class LiveRoutePulse(
+    val id: Long,
+    val label: String,
+    val fromMesh: Boolean,
+    val toMesh: Boolean,
+    val fromInternet: Boolean,
+    val toInternet: Boolean,
+    val timestampMs: Long
+)
+
+data class RadioSnapshot(
+    val internetState: InternetState = InternetState.OFF,
+    val internetBrokerLabel: String = "Standby",
+    val internetError: String? = null,
+    val hasDeviceInternet: Boolean = false,
+    val meshState: MeshState = MeshState.OFF,
+    val meshStatusNote: String = "Starting nearby radar...",
+    val bluetoothOn: Boolean = true,
+    val wifiOn: Boolean = true,
+    val locationOn: Boolean = true,
+    val permissionsGranted: Boolean = false,
+    val locationPermissionGranted: Boolean = false,
+    val playServicesAvailable: Boolean = true,
+    val myLocation: LocationFix? = null,
+    val directMeshPeers: List<PeerInfo> = emptyList(),
+    val allPeers: List<PeerInfo> = emptyList(),
+    val relayedCount: Int = 0,
+    val sentCount: Int = 0,
+    val receivedCount: Int = 0,
+    val lastPulse: LiveRoutePulse? = null,
+    val activeRoutingRule: String = "Checking available paths...",
+    val activeGatewayName: String = "",
+    val readinessIssues: List<ReadinessIssue> = emptyList(),
+    val isBridgeActive: Boolean = false
+) {
+    val totalOnlinePeers: Int get() = allPeers.count { it.isOnline }
+    val directMeshCount: Int get() = directMeshPeers.size
+    val remoteInternetCount: Int get() = allPeers.count { it.isOnline && it.viaInternet && !it.isDirectMesh }
+    val bridgedOfflineCount: Int get() = allPeers.count { it.isOnline && !it.peerHasInternet && (it.isDirectMesh || it.bridgeGatewayName.isNotBlank()) }
+}

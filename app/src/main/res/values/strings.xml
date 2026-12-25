@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RelayTalk</string>
+    <string name="nav_radio">Radio</string>
+    <string name="nav_map">Map</string>
+    <string name="nav_team">Team</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_setup">Setup</string>
+    <string name="notification_channel_name">RelayTalk Active Radio</string>
+    <string name="notification_channel_desc">Keeps nearby mesh and internet bridge connected while running.</string>
+    <string name="notification_title">RelayTalk Active</string>
+    <string name="notification_stop">Stop</string>
+    <string name="ptt_hold_to_talk">Hold to talk</string>
+    <string name="cd_ptt_button">Push to talk button. Hold to record and release to send voice message.</string>
+    <string name="cd_replay_clip">Replay voice clip</string>
+    <string name="cd_stop_playback">Stop playback</string>
+    <string name="cd_delete_clip">Delete voice clip</string>
+    <string name="cd_copy_logs">Copy diagnostic logs</string>
+    <string name="cd_copy_invite">Copy team invite code</string>
+    <string name="cd_toggle_passphrase">Show or hide passphrase</string>
+    <string name="cd_pick_photo">Choose profile photo</string>
+    <string name="cd_call_member">Call teammate</string>
+    <string name="cd_private_talk">Private direct talk</string>
+    <string name="cd_private_chat">Private chat and photos</string>
+    <string name="cd_send_photo">Send photo</string>
+    <string name="cd_locate_member">Show teammate on map</string>
+    <string name="cd_recenter_map">Center map on team</string>
+    <string name="status_internet_on">Internet ON</string>
+    <string name="status_internet_connecting">Connecting…</string>
+    <string name="status_internet_off">Internet OFF</string>
+</resources>

@@ -1,0 +1,1660 @@
+package com.example.network
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.util.Base64
+import androidx.core.content.ContextCompat
+import com.example.audio.LiveChunkPlaybackRequest
+import com.example.audio.LiveVoiceChunk
+import com.example.audio.PlaybackRequest
+import com.example.audio.RecordedVoiceClip
+import com.example.audio.VoiceAudioManager
+import com.example.core.DerivedTeamKeys
+import com.example.core.EventLogger
+import com.example.core.ImaAdpcmCodec
+import com.example.core.IncomingCallAlert
+import com.example.core.InternetState
+import com.example.core.LiveRoutePulse
+import com.example.core.LogCategory
+import com.example.core.MeshState
+import com.example.core.PacketType
+import com.example.core.PeerInfo
+import com.example.core.RadioSnapshot
+import com.example.core.ReadinessAction
+import com.example.core.ReadinessIssue
+import com.example.core.RelayEnvelope
+import com.example.core.VoiceCrypto
+import com.example.data.AppSettings
+import com.example.data.ChatMessageDao
+import com.example.data.ChatMessageEntity
+import com.example.data.TeamMemberDao
+import com.example.data.TeamMemberEntity
+import com.example.data.VoiceClipDao
+import com.example.data.VoiceClipEntity
+import com.example.location.TeamLocationTracker
+import com.example.service.WalkieForegroundService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+
+/**
+ * 20-Person Automatic Smart Router + Multi-Hop Mesh Relay + Bidirectional Internet Bridge.
+ * Supports:
+ * - Team broadcast & private 1-to-1 Voice Talk (with silent intermediate relay)
+ * - Private Call Ping (ring/buzz alert on target device)
+ * - Team & private 1-to-1 encrypted Text Chat and Photo sharing (works offline & online!)
+ * - Presence, GPS Location, and Profile sync across all transports.
+ */
+class SmartRelayEngine(
+    private val context: Context,
+    private val audioManager: VoiceAudioManager,
+    private val locationTracker: TeamLocationTracker,
+    private val clipDao: VoiceClipDao,
+    private val teamDao: TeamMemberDao,
+    private val chatDao: ChatMessageDao,
+    private val logger: EventLogger
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val clipsDir = File(context.filesDir, "clips").apply { mkdirs() }
+    private val photosDir = File(context.filesDir, "chat_photos").apply { mkdirs() }
+
+    private val _snapshot = MutableStateFlow(RadioSnapshot())
+    val snapshot: StateFlow<RadioSnapshot> = _snapshot.asStateFlow()
+
+    private val _incomingCallAlert = MutableStateFlow<IncomingCallAlert?>(null)
+    val incomingCallAlert: StateFlow<IncomingCallAlert?> = _incomingCallAlert.asStateFlow()
+
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private val seenMessageIds: MutableSet<String> = Collections.synchronizedSet(
+        Collections.newSetFromMap(object : LinkedHashMap<String, Boolean>(1024, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+                return size > 1024
+            }
+        })
+    )
+
+    private val knownPeers = ConcurrentHashMap<String, PeerInfo>()
+    private val liveReceiveBuffers = ConcurrentHashMap<String, LiveReceiveBuffer>()
+    private var directEndpoints: List<DirectMeshEndpoint> = emptyList()
+    private val pulseCounter = AtomicLong(1L)
+
+    private class LiveReceiveBuffer(
+        val streamId: String,
+        val senderId: String,
+        val senderName: String,
+        val isPrivate: Boolean,
+        val sampleRate: Int,
+        val routeText: String,
+        val hops: Int,
+        val transportKind: String,
+        val timestampMs: Long
+    ) {
+        val chunks: MutableMap<Int, ShortArray> = Collections.synchronizedSortedMap(java.util.TreeMap())
+        @Volatile var finalized: Boolean = false
+        var idleJob: Job? = null
+    }
+
+    private var currentSettings: AppSettings = AppSettings()
+    private var currentKeys: DerivedTeamKeys = VoiceCrypto.deriveKeys("TEAM-1", "relay2026")
+    private var started = false
+    private var heartbeatJob: Job? = null
+    private var profileJob: Job? = null
+    private var locationObserveJob: Job? = null
+    private var receiversRegistered = false
+
+    private val internetTransport = MqttInternetTransport(
+        logger = logger,
+        onStateChanged = { state, brokerLabel, error ->
+            _snapshot.update { s ->
+                s.copy(
+                    internetState = state,
+                    internetBrokerLabel = brokerLabel,
+                    internetError = error
+                )
+            }
+            recomputeDerivedState()
+            if (state == InternetState.ONLINE) {
+                scope.launch {
+                    sendPresenceBeat()
+                    delay(400)
+                    sendProfileBroadcast()
+                }
+            }
+        },
+        onMessageReceived = { bytes ->
+            handleIncomingRaw(bytes, fromInternet = true, fromEndpointId = null)
+        }
+    )
+
+    private val meshTransport = NearbyMeshTransport(
+        context = context,
+        logger = logger,
+        onStateChanged = { state, note ->
+            _snapshot.update { s -> s.copy(meshState = state, meshStatusNote = note) }
+            recomputeDerivedState()
+        },
+        onPeersChanged = { endpoints ->
+            directEndpoints = endpoints
+            val now = System.currentTimeMillis()
+            for (ep in endpoints) {
+                val existing = knownPeers[ep.nodeId]
+                knownPeers[ep.nodeId] = (existing ?: PeerInfo(
+                    nodeId = ep.nodeId,
+                    displayName = ep.displayName,
+                    viaMesh = true,
+                    viaInternet = false,
+                    lastSeenMs = now,
+                    hopsAway = 1,
+                    isDirectMesh = true,
+                    isOnline = true
+                )).copy(
+                    displayName = ep.displayName,
+                    viaMesh = true,
+                    isDirectMesh = true,
+                    hopsAway = 1,
+                    lastSeenMs = now,
+                    isOnline = true
+                )
+            }
+            val activeIds = endpoints.map { it.nodeId }.toSet()
+            knownPeers.entries.forEach { (id, info) ->
+                if (info.isDirectMesh && id !in activeIds) {
+                    knownPeers[id] = info.copy(isDirectMesh = false)
+                }
+            }
+            recomputeDerivedState()
+            scope.launch {
+                sendPresenceBeat()
+                delay(350)
+                sendProfileBroadcast()
+            }
+        },
+        onPayloadReceived = { endpointId, bytes ->
+            handleIncomingRaw(bytes, fromInternet = false, fromEndpointId = endpointId)
+        }
+    )
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            scope.launch {
+                delay(300)
+                refreshHardwareStatus()
+                if (started && currentSettings.internetEnabled) {
+                    internetTransport.onNetworkChanged()
+                }
+                if (started && currentSettings.meshEnabled && directEndpoints.isEmpty()) {
+                    meshTransport.recoverAfterNetworkChange("Network changed — refreshing nearby links...")
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            scope.launch {
+                delay(300)
+                refreshHardwareStatus()
+                if (started && currentSettings.internetEnabled) {
+                    internetTransport.onNetworkChanged()
+                }
+                if (started && currentSettings.meshEnabled) {
+                    meshTransport.recoverAfterNetworkChange(
+                        reason = "Wi-Fi disconnected — switching to Bluetooth & Wi-Fi Direct..."
+                    )
+                }
+            }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            refreshHardwareStatus()
+        }
+    }
+
+    private val radioStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshHardwareStatus()
+            if (!started) return
+            if (intent?.action == WifiManager.NETWORK_STATE_CHANGED_ACTION) {
+                if (currentSettings.meshEnabled && directEndpoints.isEmpty()) {
+                    meshTransport.recoverAfterNetworkChange(
+                        reason = "Wi-Fi state changed — refreshing Bluetooth & Wi-Fi Direct..."
+                    )
+                }
+            } else {
+                applyTransports()
+            }
+        }
+    }
+
+    fun start(settings: AppSettings) {
+        currentSettings = settings
+        currentKeys = VoiceCrypto.deriveKeys(settings.channelCode, settings.passphrase)
+        audioManager.setRogerBeepEnabled(settings.rogerBeep)
+
+        if (!started) {
+            started = true
+            scope.launch { loadCachedRoster() }
+            registerMonitors()
+            startLocationObserver()
+            startHeartbeat()
+            startProfileRefreshLoop()
+            logger.log(
+                LogCategory.SYSTEM,
+                "Smart Radio started on ${VoiceCrypto.normalizeChannel(settings.channelCode)} (voice, private call, chat & photos)."
+            )
+        }
+
+        refreshHardwareStatus()
+        applyLocationState()
+        applyTransports()
+    }
+
+    fun applySettings(settings: AppSettings) {
+        val channelChanged = settings.channelCode != currentSettings.channelCode ||
+            settings.passphrase != currentSettings.passphrase
+        val profileChanged = settings.displayName != currentSettings.displayName ||
+            settings.role != currentSettings.role ||
+            settings.statusNote != currentSettings.statusNote ||
+            settings.phoneNumber != currentSettings.phoneNumber ||
+            settings.avatarBase64 != currentSettings.avatarBase64
+        val locationPrefChanged = settings.shareLocation != currentSettings.shareLocation
+
+        currentSettings = settings
+        audioManager.setRogerBeepEnabled(settings.rogerBeep)
+
+        if (channelChanged) {
+            currentKeys = VoiceCrypto.deriveKeys(settings.channelCode, settings.passphrase)
+            knownPeers.clear()
+            logger.log(
+                LogCategory.SYSTEM,
+                "Switched to channel ${VoiceCrypto.normalizeChannel(settings.channelCode)}."
+            )
+            internetTransport.stop()
+            meshTransport.stop()
+        }
+
+        if (started) {
+            refreshHardwareStatus()
+            if (locationPrefChanged) applyLocationState()
+            applyTransports()
+            if (profileChanged || channelChanged) {
+                scope.launch {
+                    sendPresenceBeat()
+                    delay(200)
+                    sendProfileBroadcast()
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        started = false
+        heartbeatJob?.cancel()
+        profileJob?.cancel()
+        locationObserveJob?.cancel()
+        locationTracker.stop()
+        internetTransport.stop()
+        meshTransport.stop()
+        unregisterMonitors()
+        logger.log(LogCategory.SYSTEM, "Radio stopped.")
+    }
+
+    fun dismissIncomingCallAlert() {
+        _incomingCallAlert.value = null
+    }
+
+    fun refreshReadinessAndRestart() {
+        refreshHardwareStatus()
+        if (started) {
+            applyLocationState()
+            applyTransports()
+            if (currentSettings.internetEnabled) {
+                internetTransport.nudgeReconnect()
+            }
+            if (currentSettings.meshEnabled && directEndpoints.isEmpty()) {
+                meshTransport.recoverAfterNetworkChange("Refreshing Bluetooth & Wi-Fi Direct links...")
+            }
+            scope.launch {
+                sendPresenceBeat()
+                sendProfileBroadcast()
+            }
+        }
+    }
+
+    fun requiredRuntimePermissions(): Array<String> {
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        return perms.distinct().toTypedArray()
+    }
+
+    fun hasNearbyPermissions(): Boolean {
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            }
+        }
+        return needed.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun sendLiveVoiceChunk(
+        chunk: LiveVoiceChunk,
+        recipientId: String = "",
+        recipientName: String = ""
+    ) {
+        scope.launch {
+            val msgId = "${chunk.streamId}_${chunk.seq}"
+            seenMessageIds.add(msgId)
+
+            val payloadBytes = chunk.adpcmBytes
+            val encrypted = VoiceCrypto.encrypt(payloadBytes, currentKeys.aesKey)
+            val b64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
+
+            val envelope = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.VOICE_LIVE,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Me" },
+                recipientId = recipientId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                sampleRate = chunk.sampleRate,
+                durationMs = chunk.totalDurationMs,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Me" }),
+                encryptedPayloadB64 = b64,
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size,
+                streamId = chunk.streamId,
+                seq = chunk.seq,
+                isFinal = chunk.isFinal
+            )
+            val bytes = envelope.toJsonBytes()
+            val (meshSent, inetSent) = transmitBytes(bytes)
+
+            if (chunk.seq == 0) {
+                val scopePrefix = if (recipientId.isNotBlank()) "Private live to ${recipientName.ifBlank { "teammate" }} · " else "Live · "
+                emitPulse(
+                    label = if (meshSent > 0 || inetSent) scopePrefix + formatSendLabel(meshSent, inetSent) else "TX (No link)",
+                    fromMesh = false,
+                    toMesh = meshSent > 0,
+                    fromInternet = false,
+                    toInternet = inetSent
+                )
+            }
+        }
+    }
+
+    fun saveOutgoingLiveClip(
+        clip: RecordedVoiceClip,
+        recipientId: String = "",
+        recipientName: String = "",
+        viaVolumeButton: Boolean = false
+    ) {
+        scope.launch {
+            val meshSent = if (currentSettings.meshEnabled) directEndpoints.size else 0
+            val inetSent = currentSettings.internetEnabled && _snapshot.value.internetState == InternetState.ONLINE
+            val savedFile = saveClipBytes(clip.streamId, clip.adpcmBytes)
+            val scopePrefix = if (recipientId.isNotBlank()) "Private to ${recipientName.ifBlank { "teammate" }} · " else ""
+            val keyHint = if (viaVolumeButton) " · Vol PTT" else ""
+            val routeLabel = scopePrefix + formatSendLabel(meshSent, inetSent) + " · Live" + keyHint
+
+            clipDao.insert(
+                VoiceClipEntity(
+                    id = clip.streamId,
+                    senderName = currentSettings.displayName.ifBlank { "Me" },
+                    isOutgoing = true,
+                    timestampMs = System.currentTimeMillis(),
+                    durationMs = clip.durationMs,
+                    sampleRate = clip.sampleRate,
+                    filePath = savedFile.absolutePath,
+                    routeSummary = routeLabel,
+                    hops = 0,
+                    transportKind = transportKindOf(meshSent, inetSent),
+                    waveformCsv = clip.waveform.joinToString(",") { "%.2f".format(it) },
+                    peerId = recipientId
+                )
+            )
+            pruneOldClips()
+
+            _snapshot.update { it.copy(sentCount = it.sentCount + 1) }
+            logger.log(LogCategory.AUDIO, "$routeLabel (${String.format("%.1f", clip.durationMs / 1000.0)}s)")
+        }
+    }
+
+    fun sendVoiceClip(
+        clip: RecordedVoiceClip,
+        recipientId: String = "",
+        recipientName: String = "",
+        viaVolumeButton: Boolean = false
+    ) {
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+
+            val encrypted = VoiceCrypto.encrypt(clip.adpcmBytes, currentKeys.aesKey)
+            val b64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
+
+            val envelope = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.VOICE,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Me" },
+                recipientId = recipientId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                sampleRate = clip.sampleRate,
+                durationMs = clip.durationMs,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Me" }),
+                encryptedPayloadB64 = b64,
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size
+            )
+            val bytes = envelope.toJsonBytes()
+            val (meshSent, inetSent) = transmitBytes(bytes)
+
+            val savedFile = saveClipBytes(msgId, clip.adpcmBytes)
+            val scopePrefix = if (recipientId.isNotBlank()) "Private to ${recipientName.ifBlank { "teammate" }} · " else ""
+            val keyHint = if (viaVolumeButton) " · Vol PTT" else ""
+            val routeLabel = scopePrefix + formatSendLabel(meshSent, inetSent) + keyHint
+
+            clipDao.insert(
+                VoiceClipEntity(
+                    id = msgId,
+                    senderName = currentSettings.displayName.ifBlank { "Me" },
+                    isOutgoing = true,
+                    timestampMs = envelope.timestampMs,
+                    durationMs = clip.durationMs,
+                    sampleRate = clip.sampleRate,
+                    filePath = savedFile.absolutePath,
+                    routeSummary = routeLabel,
+                    hops = 0,
+                    transportKind = transportKindOf(meshSent, inetSent),
+                    waveformCsv = clip.waveform.joinToString(",") { "%.2f".format(it) },
+                    peerId = recipientId
+                )
+            )
+            pruneOldClips()
+
+            _snapshot.update { it.copy(sentCount = it.sentCount + 1) }
+            emitPulse(
+                label = if (meshSent > 0 || inetSent) "TX → $routeLabel" else "TX (No link)",
+                fromMesh = false,
+                toMesh = meshSent > 0,
+                fromInternet = false,
+                toInternet = inetSent
+            )
+            logger.log(LogCategory.AUDIO, "$routeLabel (${String.format("%.1f", clip.durationMs / 1000.0)}s)")
+        }
+    }
+
+    fun sendCallPing(recipientId: String, recipientName: String) {
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val payload = JSONObject().apply {
+                put("kind", "ring")
+                put("caller", currentSettings.displayName.ifBlank { "Teammate" })
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.CALL_PING,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Teammate" },
+                recipientId = recipientId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Teammate" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size
+            )
+            val (meshSent, inetSent) = transmitBytes(env.toJsonBytes())
+            logger.log(LogCategory.RELAY, "Rang $recipientName (${formatSendLabel(meshSent, inetSent)})")
+        }
+    }
+
+    fun sendChatMessage(text: String, recipientId: String = "") {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val payload = JSONObject().apply {
+                put("txt", clean)
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.CHAT,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Me" },
+                recipientId = recipientId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Me" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size
+            )
+            val (meshSent, inetSent) = transmitBytes(env.toJsonBytes())
+            val threadId = recipientId.ifBlank { TEAM_THREAD_ID }
+            val routeLabel = formatSendLabel(meshSent, inetSent)
+
+            chatDao.insert(
+                ChatMessageEntity(
+                    id = msgId,
+                    threadId = threadId,
+                    senderId = currentSettings.nodeId,
+                    senderName = currentSettings.displayName.ifBlank { "Me" },
+                    isOutgoing = true,
+                    timestampMs = env.timestampMs,
+                    text = clean,
+                    photoPath = "",
+                    routeSummary = routeLabel,
+                    transportKind = transportKindOf(meshSent, inetSent)
+                )
+            )
+            chatDao.pruneToLatest(250)
+            logger.log(LogCategory.RELAY, "Chat sent ($routeLabel)")
+        }
+    }
+
+    fun sendPhotoMessage(photoBytes: ByteArray, caption: String = "", recipientId: String = "") {
+        if (photoBytes.isEmpty()) return
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val payload = JSONObject().apply {
+                put("cap", caption.trim())
+                put("img", Base64.encodeToString(photoBytes, Base64.NO_WRAP))
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.PHOTO,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Me" },
+                recipientId = recipientId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Me" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size
+            )
+            val (meshSent, inetSent) = transmitBytes(env.toJsonBytes())
+            val savedFile = savePhotoBytes(msgId, photoBytes)
+            val threadId = recipientId.ifBlank { TEAM_THREAD_ID }
+            val routeLabel = formatSendLabel(meshSent, inetSent)
+
+            chatDao.insert(
+                ChatMessageEntity(
+                    id = msgId,
+                    threadId = threadId,
+                    senderId = currentSettings.nodeId,
+                    senderName = currentSettings.displayName.ifBlank { "Me" },
+                    isOutgoing = true,
+                    timestampMs = env.timestampMs,
+                    text = caption.trim(),
+                    photoPath = savedFile.absolutePath,
+                    routeSummary = routeLabel,
+                    transportKind = transportKindOf(meshSent, inetSent)
+                )
+            )
+            pruneOldPhotos()
+            logger.log(LogCategory.RELAY, "Photo sent (${photoBytes.size / 1024} KB · $routeLabel)")
+        }
+    }
+
+    private fun transmitBytes(bytes: ByteArray): Pair<Int, Boolean> {
+        val meshSent = if (currentSettings.meshEnabled) meshTransport.broadcast(bytes) else 0
+        val inetSent = if (currentSettings.internetEnabled) internetTransport.publish(bytes) else false
+        return meshSent to inetSent
+    }
+
+    private fun formatSendLabel(meshSent: Int, inetSent: Boolean): String = when {
+        meshSent > 0 && inetSent -> "Mesh ($meshSent) + Net"
+        meshSent > 0 -> "Nearby Mesh ($meshSent)"
+        inetSent -> "Internet Bridge"
+        else -> "Saved offline"
+    }
+
+    private fun transportKindOf(meshSent: Int, inetSent: Boolean): String = when {
+        meshSent > 0 && inetSent -> "BOTH"
+        meshSent > 0 -> "MESH"
+        inetSent -> "INTERNET"
+        else -> "LOCAL"
+    }
+
+    private fun handleIncomingRaw(
+        rawBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        scope.launch {
+            val env = RelayEnvelope.fromJsonBytes(rawBytes) ?: return@launch
+            if (env.senderId == currentSettings.nodeId) return@launch
+            if (!seenMessageIds.add(env.msgId)) return@launch
+
+            val decrypted = VoiceCrypto.decrypt(env.encryptedBytes(), currentKeys.aesKey)
+            if (decrypted == null) {
+                if (env.type == PacketType.VOICE || env.type == PacketType.CHAT || env.type == PacketType.PHOTO) {
+                    logger.log(LogCategory.SYSTEM, "Ignored locked packet (different team passphrase).")
+                }
+                return@launch
+            }
+
+            when (env.type) {
+                PacketType.PRESENCE -> handlePresence(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.PROFILE -> handleProfile(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.VOICE -> handleVoice(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.VOICE_LIVE -> handleVoiceLive(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.CALL_PING -> handleCallPing(env, fromInternet, fromEndpointId)
+                PacketType.CHAT -> handleChat(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.PHOTO -> handlePhoto(env, decrypted, fromInternet, fromEndpointId)
+            }
+        }
+    }
+
+    private suspend fun handleVoiceLive(
+        env: RelayEnvelope,
+        adpcmChunk: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Always relay silently first so middle phones forward even private live calls in real time!
+        val (meshRelayed, inetRelayed) = forwardPacketIfAllowed(
+            env = env,
+            fromInternet = fromInternet,
+            fromEndpointId = fromEndpointId,
+            isVoice = false
+        )
+        if (env.seq == 0 && (meshRelayed > 0 || inetRelayed)) {
+            _snapshot.update { it.copy(relayedCount = it.relayedCount + 1) }
+            val bridgeLabel = when {
+                fromInternet && meshRelayed > 0 -> "Live bridge Net → $meshRelayed nearby"
+                !fromInternet && inetRelayed -> "Live bridge ${env.senderName} → Net"
+                else -> "Live relay hop to $meshRelayed nearby"
+            }
+            logger.log(LogCategory.RELAY, bridgeLabel)
+            emitPulse(bridgeLabel, !fromInternet, meshRelayed > 0, fromInternet, inetRelayed)
+        }
+
+        // Private live call intended for another phone: DO NOT play or save locally
+        if (env.isPrivate && env.recipientId != currentSettings.nodeId) return
+
+        val streamKey = env.streamId.ifBlank { env.msgId }
+        val routeText = buildRouteSummary(env, fromInternet)
+        val transportKind = when {
+            fromInternet && env.routeTrail.size > 1 -> "BOTH"
+            fromInternet -> "INTERNET"
+            env.hops > 0 -> "RELAY"
+            else -> "MESH"
+        }
+
+        val isNewStream = !liveReceiveBuffers.containsKey(streamKey)
+        val buffer = liveReceiveBuffers.getOrPut(streamKey) {
+            LiveReceiveBuffer(
+                streamId = streamKey,
+                senderId = env.senderId,
+                senderName = env.senderName,
+                isPrivate = env.isPrivate,
+                sampleRate = env.sampleRate,
+                routeText = routeText,
+                hops = env.hops,
+                transportKind = transportKind,
+                timestampMs = env.timestampMs
+            )
+        }
+
+        val pcm = if (adpcmChunk.isNotEmpty()) ImaAdpcmCodec.decode(adpcmChunk) else ShortArray(0)
+        if (pcm.isNotEmpty()) {
+            buffer.chunks[env.seq] = pcm
+        }
+
+        if (isNewStream) {
+            WalkieForegroundService.showLiveSpeakerAlert(
+                context = context,
+                speakerName = env.senderName,
+                isPrivate = env.isPrivate,
+                routeLabel = routeText
+            )
+            emitPulse("LIVE RX from ${env.senderName}", !fromInternet, false, fromInternet, false)
+            logger.log(LogCategory.AUDIO, "Live ${if (env.isPrivate) "private " else ""}voice from ${env.senderName} ($routeText)")
+        }
+
+        // Auto-play live audio immediately regardless of whether user is active or screen is off!
+        if (currentSettings.autoPlayIncoming) {
+            audioManager.enqueueLiveChunk(
+                LiveChunkPlaybackRequest(
+                    streamId = streamKey,
+                    seq = env.seq,
+                    senderName = if (env.isPrivate) "${env.senderName} (Private)" else env.senderName,
+                    pcmSamples = pcm,
+                    sampleRate = env.sampleRate,
+                    isFinal = env.isFinal
+                )
+            )
+        }
+
+        buffer.idleJob?.cancel()
+        if (env.isFinal) {
+            finalizeLiveReceiveBuffer(buffer)
+        } else {
+            buffer.idleJob = scope.launch {
+                delay(2_600L)
+                finalizeLiveReceiveBuffer(buffer)
+            }
+        }
+    }
+
+    private suspend fun finalizeLiveReceiveBuffer(buffer: LiveReceiveBuffer) {
+        if (buffer.finalized) return
+        buffer.finalized = true
+        buffer.idleJob?.cancel()
+        liveReceiveBuffers.remove(buffer.streamId)
+        WalkieForegroundService.clearLiveSpeakerAlert(context)
+
+        val ordered = synchronized(buffer.chunks) { buffer.chunks.values.toList() }
+        val totalSamples = ordered.sumOf { it.size }
+        if (totalSamples < (buffer.sampleRate * 0.15f).toInt()) return
+
+        val merged = ShortArray(totalSamples)
+        var pos = 0
+        for (arr in ordered) {
+            System.arraycopy(arr, 0, merged, pos, arr.size)
+            pos += arr.size
+        }
+        val durationMs = ((totalSamples * 1000L) / buffer.sampleRate.coerceAtLeast(4000)).coerceAtLeast(300L)
+        val encoded = ImaAdpcmCodec.encode(merged)
+        val waveform = ImaAdpcmCodec.computeWaveformBars(merged, 28)
+        val savedFile = saveClipBytes(buffer.streamId, encoded)
+
+        clipDao.insert(
+            VoiceClipEntity(
+                id = buffer.streamId,
+                senderName = buffer.senderName,
+                isOutgoing = false,
+                timestampMs = buffer.timestampMs,
+                durationMs = durationMs,
+                sampleRate = buffer.sampleRate,
+                filePath = savedFile.absolutePath,
+                routeSummary = if (buffer.isPrivate) "Private · Live · ${buffer.routeText}" else "Live · ${buffer.routeText}",
+                hops = buffer.hops,
+                transportKind = buffer.transportKind,
+                waveformCsv = waveform.joinToString(",") { "%.2f".format(it) },
+                peerId = if (buffer.isPrivate) buffer.senderId else ""
+            )
+        )
+        pruneOldClips()
+        _snapshot.update { it.copy(receivedCount = it.receivedCount + 1) }
+    }
+
+    private suspend fun handleCallPing(
+        env: RelayEnvelope,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Always relay silently across mesh/internet so target gets the ring even offline
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+
+        if (env.isPrivate && env.recipientId != currentSettings.nodeId) return
+
+        val routeText = buildRouteSummary(env, fromInternet)
+        _incomingCallAlert.value = IncomingCallAlert(
+            id = env.msgId,
+            callerId = env.senderId,
+            callerName = env.senderName,
+            timestampMs = env.timestampMs,
+            routeSummary = routeText
+        )
+        audioManager.playIncomingRingTone()
+        WalkieForegroundService.showIncomingMessageAlert(
+            context = context,
+            title = "${env.senderName} is ringing you",
+            body = "Tap to open Private Direct Talk · $routeText"
+        )
+        logger.log(LogCategory.AUDIO, "Private call ring from ${env.senderName} ($routeText)")
+    }
+
+    private suspend fun handleChat(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Relay silently for others first
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+
+        if (env.isPrivate && env.recipientId != currentSettings.nodeId) return
+
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+        val text = obj.optString("txt", "").trim()
+        if (text.isEmpty()) return
+
+        val threadId = if (env.isPrivate) env.senderId else TEAM_THREAD_ID
+        val routeText = buildRouteSummary(env, fromInternet)
+        val kind = when {
+            fromInternet && env.routeTrail.size > 1 -> "BOTH"
+            fromInternet -> "INTERNET"
+            env.hops > 0 -> "RELAY"
+            else -> "MESH"
+        }
+
+        chatDao.insert(
+            ChatMessageEntity(
+                id = env.msgId,
+                threadId = threadId,
+                senderId = env.senderId,
+                senderName = env.senderName,
+                isOutgoing = false,
+                timestampMs = env.timestampMs,
+                text = text,
+                photoPath = "",
+                routeSummary = routeText,
+                transportKind = kind
+            )
+        )
+        chatDao.pruneToLatest(250)
+        if (currentSettings.autoPlayIncoming) {
+            audioManager.playMessageAlertChime()
+        }
+        WalkieForegroundService.showIncomingMessageAlert(
+            context = context,
+            title = if (env.isPrivate) "${env.senderName} (Private)" else env.senderName,
+            body = text
+        )
+        logger.log(LogCategory.RELAY, "Message from ${env.senderName} ($routeText)")
+    }
+
+    private suspend fun handlePhoto(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Relay silently for others first
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+
+        if (env.isPrivate && env.recipientId != currentSettings.nodeId) return
+
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+        val caption = obj.optString("cap", "").trim()
+        val imgB64 = obj.optString("img", "")
+        if (imgB64.isBlank()) return
+        val photoBytes = runCatching { Base64.decode(imgB64, Base64.NO_WRAP) }.getOrNull() ?: return
+
+        val savedFile = savePhotoBytes(env.msgId, photoBytes)
+        val threadId = if (env.isPrivate) env.senderId else TEAM_THREAD_ID
+        val routeText = buildRouteSummary(env, fromInternet)
+        val kind = when {
+            fromInternet && env.routeTrail.size > 1 -> "BOTH"
+            fromInternet -> "INTERNET"
+            env.hops > 0 -> "RELAY"
+            else -> "MESH"
+        }
+
+        chatDao.insert(
+            ChatMessageEntity(
+                id = env.msgId,
+                threadId = threadId,
+                senderId = env.senderId,
+                senderName = env.senderName,
+                isOutgoing = false,
+                timestampMs = env.timestampMs,
+                text = caption,
+                photoPath = savedFile.absolutePath,
+                routeSummary = routeText,
+                transportKind = kind
+            )
+        )
+        pruneOldPhotos()
+        if (currentSettings.autoPlayIncoming) {
+            audioManager.playMessageAlertChime()
+        }
+        WalkieForegroundService.showIncomingMessageAlert(
+            context = context,
+            title = if (env.isPrivate) "${env.senderName} sent a private photo" else "${env.senderName} sent a photo",
+            body = caption.ifBlank { "Tap to view photo · $routeText" }
+        )
+        logger.log(LogCategory.RELAY, "Photo from ${env.senderName} (${photoBytes.size / 1024} KB · $routeText)")
+    }
+
+    private suspend fun handlePresence(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        val now = System.currentTimeMillis()
+        val meta = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull()
+        val role = meta?.optString("role", "") ?: ""
+        val statusNote = meta?.optString("st", "") ?: ""
+        val hasLat = meta?.has("lat") == true && !meta.isNull("lat")
+        val hasLng = meta?.has("lng") == true && !meta.isNull("lng")
+        val lat = if (hasLat) meta?.optDouble("lat") else null
+        val lng = if (hasLng) meta?.optDouble("lng") else null
+        val acc = if (meta?.has("acc") == true && !meta.isNull("acc")) meta.optDouble("acc").toFloat() else null
+        val locTs = if (meta?.has("lts") == true && !meta.isNull("lts")) meta.optLong("lts") else null
+        val hasInet = meta?.optBoolean("inet", env.hasInternet) ?: env.hasInternet
+        val nc = meta?.optInt("nc", env.nearbyCount) ?: env.nearbyCount
+
+        val hops = (env.maxTtl - env.ttl).coerceAtLeast(1)
+        val isDirect = !fromInternet && env.routeTrail.size <= 1
+        val gateway = if (fromInternet && !hasInet && env.routeTrail.size > 1) {
+            env.routeTrail.last()
+        } else if (!fromInternet && env.routeTrail.size > 1) {
+            env.routeTrail.last()
+        } else ""
+
+        val existing = knownPeers[env.senderId]
+        val updated = (existing ?: PeerInfo(
+            nodeId = env.senderId,
+            displayName = env.senderName,
+            lastSeenMs = now
+        )).copy(
+            displayName = env.senderName,
+            role = if (role.isNotBlank()) role else (existing?.role ?: ""),
+            statusNote = if (statusNote.isNotBlank()) statusNote else (existing?.statusNote ?: "Available"),
+            viaMesh = !fromInternet || (existing?.isDirectMesh == true),
+            viaInternet = fromInternet || (existing?.viaInternet == true),
+            lastSeenMs = now,
+            hopsAway = if (isDirect) 1 else hops,
+            isDirectMesh = (existing?.isDirectMesh == true) || isDirect,
+            peerHasInternet = hasInet,
+            peerNearbyCount = nc,
+            bridgeGatewayName = if (gateway.isNotBlank()) gateway else (existing?.bridgeGatewayName ?: ""),
+            latitude = lat ?: existing?.latitude,
+            longitude = lng ?: existing?.longitude,
+            locationAccuracy = acc ?: existing?.locationAccuracy,
+            locationUpdatedMs = locTs ?: existing?.locationUpdatedMs,
+            isOnline = true
+        )
+        knownPeers[env.senderId] = updated
+        persistPeer(updated)
+
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+        recomputeDerivedState()
+    }
+
+    private suspend fun handleProfile(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        val now = System.currentTimeMillis()
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+        val existing = knownPeers[env.senderId]
+        val updated = (existing ?: PeerInfo(
+            nodeId = env.senderId,
+            displayName = env.senderName,
+            lastSeenMs = now
+        )).copy(
+            displayName = obj.optString("name", env.senderName).ifBlank { env.senderName },
+            role = obj.optString("role", existing?.role ?: ""),
+            statusNote = obj.optString("st", existing?.statusNote ?: "Available").ifBlank { "Available" },
+            phoneNumber = obj.optString("ph", existing?.phoneNumber ?: ""),
+            avatarBase64 = obj.optString("av", existing?.avatarBase64 ?: ""),
+            lastSeenMs = now,
+            isOnline = true
+        )
+        knownPeers[env.senderId] = updated
+        persistPeer(updated)
+
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+        recomputeDerivedState()
+    }
+
+    private suspend fun handleVoice(
+        env: RelayEnvelope,
+        adpcmBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Always relay first so intermediate phones forward private calls silently too!
+        val (meshRelayed, inetRelayed) = forwardPacketIfAllowed(
+            env = env,
+            fromInternet = fromInternet,
+            fromEndpointId = fromEndpointId,
+            isVoice = true
+        )
+
+        if (meshRelayed > 0 || inetRelayed) {
+            _snapshot.update { it.copy(relayedCount = it.relayedCount + 1) }
+            val bridgeLabel = when {
+                fromInternet && meshRelayed > 0 -> "Bridged Internet → $meshRelayed nearby"
+                !fromInternet && inetRelayed -> "Bridged ${env.senderName} → Internet"
+                else -> "Relayed hop to $meshRelayed nearby"
+            }
+            logger.log(LogCategory.RELAY, bridgeLabel)
+            emitPulse(bridgeLabel, !fromInternet, meshRelayed > 0, fromInternet, inetRelayed)
+        }
+
+        // If private voice clip is for someone else, DO NOT play or save it locally
+        if (env.isPrivate && env.recipientId != currentSettings.nodeId) return
+
+        val hops = env.hops
+        val routeText = buildRouteSummary(env, fromInternet)
+        val decoded = ImaAdpcmCodec.decode(adpcmBytes)
+        val waveform = ImaAdpcmCodec.computeWaveformBars(decoded, 28)
+
+        val savedFile = saveClipBytes(env.msgId, adpcmBytes)
+        val transportKind = when {
+            fromInternet && env.routeTrail.size > 1 -> "BOTH"
+            fromInternet -> "INTERNET"
+            hops > 0 -> "RELAY"
+            else -> "MESH"
+        }
+
+        clipDao.insert(
+            VoiceClipEntity(
+                id = env.msgId,
+                senderName = env.senderName,
+                isOutgoing = false,
+                timestampMs = env.timestampMs,
+                durationMs = env.durationMs,
+                sampleRate = env.sampleRate,
+                filePath = savedFile.absolutePath,
+                routeSummary = if (env.isPrivate) "Private · $routeText" else routeText,
+                hops = hops,
+                transportKind = transportKind,
+                waveformCsv = waveform.joinToString(",") { "%.2f".format(it) },
+                peerId = if (env.isPrivate) env.senderId else ""
+            )
+        )
+        pruneOldClips()
+
+        _snapshot.update { it.copy(receivedCount = it.receivedCount + 1) }
+
+        if (currentSettings.autoPlayIncoming) {
+            WalkieForegroundService.showLiveSpeakerAlert(
+                context = context,
+                speakerName = env.senderName,
+                isPrivate = env.isPrivate,
+                routeLabel = routeText
+            )
+            audioManager.enqueuePlayback(
+                PlaybackRequest(
+                    clipId = env.msgId,
+                    senderName = if (env.isPrivate) "${env.senderName} (Private)" else env.senderName,
+                    adpcmBytes = adpcmBytes,
+                    sampleRate = env.sampleRate,
+                    playIncomingChime = true
+                )
+            )
+            scope.launch {
+                delay((env.durationMs + 900L).coerceIn(1800L, 17000L))
+                if (!audioManager.isPlaying.value) {
+                    WalkieForegroundService.clearLiveSpeakerAlert(context)
+                }
+            }
+        }
+
+        logger.log(LogCategory.AUDIO, "${if (env.isPrivate) "Private voice" else "Voice"} from ${env.senderName} ($routeText)")
+
+        if (meshRelayed == 0 && !inetRelayed) {
+            emitPulse("RX from ${env.senderName}", !fromInternet, false, fromInternet, false)
+        }
+    }
+
+    private fun forwardPacketIfAllowed(
+        env: RelayEnvelope,
+        fromInternet: Boolean,
+        fromEndpointId: String?,
+        isVoice: Boolean
+    ): Pair<Int, Boolean> {
+        if (env.ttl <= 1) return 0 to false
+        val me = currentSettings.displayName.ifBlank { "Bridge" }
+        val updatedEnv = env.copy(
+            ttl = env.ttl - 1,
+            routeTrail = (env.routeTrail + me).takeLast(9)
+        )
+        val outBytes = updatedEnv.toJsonBytes()
+
+        val meshCount = if (currentSettings.meshEnabled) {
+            meshTransport.broadcast(outBytes, excludeEndpointId = fromEndpointId)
+        } else 0
+
+        val inetForwarded = if (!fromInternet && currentSettings.internetEnabled) {
+            internetTransport.publish(outBytes)
+        } else false
+
+        if (isVoice && (meshCount > 0 || inetForwarded)) {
+            logger.log(LogCategory.RELAY, "Auto-bridged ${env.senderName} (TTL ${updatedEnv.ttl}).")
+        }
+        return meshCount to inetForwarded
+    }
+
+    private suspend fun sendPresenceBeat() {
+        if (!started) return
+        val msgId = UUID.randomUUID().toString()
+        seenMessageIds.add(msgId)
+        val fix = if (currentSettings.shareLocation) locationTracker.currentFix.value else null
+        val meta = JSONObject().apply {
+            put("name", currentSettings.displayName.ifBlank { "Phone" })
+            put("role", currentSettings.role)
+            put("st", currentSettings.statusNote.ifBlank { "Available" })
+            put("inet", _snapshot.value.internetState == InternetState.ONLINE)
+            put("nc", directEndpoints.size)
+            if (fix != null) {
+                put("lat", fix.latitude)
+                put("lng", fix.longitude)
+                put("acc", fix.accuracyMeters.toDouble())
+                put("lts", fix.timestampMs)
+            }
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        val encrypted = VoiceCrypto.encrypt(meta, currentKeys.aesKey)
+        val env = RelayEnvelope(
+            msgId = msgId,
+            type = PacketType.PRESENCE,
+            senderId = currentSettings.nodeId,
+            senderName = currentSettings.displayName.ifBlank { "Phone" },
+            timestampMs = System.currentTimeMillis(),
+            ttl = RelayEnvelope.DEFAULT_TTL,
+            routeTrail = listOf(currentSettings.displayName.ifBlank { "Phone" }),
+            encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+            hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+            nearbyCount = directEndpoints.size
+        )
+        transmitBytes(env.toJsonBytes())
+    }
+
+    private suspend fun sendProfileBroadcast() {
+        if (!started) return
+        val msgId = UUID.randomUUID().toString()
+        seenMessageIds.add(msgId)
+        val obj = JSONObject().apply {
+            put("name", currentSettings.displayName.ifBlank { "Phone" })
+            put("role", currentSettings.role)
+            put("st", currentSettings.statusNote.ifBlank { "Available" })
+            put("ph", currentSettings.phoneNumber)
+            put("av", currentSettings.avatarBase64)
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+
+        val encrypted = VoiceCrypto.encrypt(obj, currentKeys.aesKey)
+        val env = RelayEnvelope(
+            msgId = msgId,
+            type = PacketType.PROFILE,
+            senderId = currentSettings.nodeId,
+            senderName = currentSettings.displayName.ifBlank { "Phone" },
+            timestampMs = System.currentTimeMillis(),
+            ttl = RelayEnvelope.DEFAULT_TTL,
+            routeTrail = listOf(currentSettings.displayName.ifBlank { "Phone" }),
+            encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+            hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+            nearbyCount = directEndpoints.size
+        )
+        transmitBytes(env.toJsonBytes())
+    }
+
+    private suspend fun loadCachedRoster() {
+        try {
+            val saved = teamDao.getAll()
+            for (m in saved) {
+                if (m.nodeId == currentSettings.nodeId) continue
+                knownPeers.putIfAbsent(
+                    m.nodeId,
+                    PeerInfo(
+                        nodeId = m.nodeId,
+                        displayName = m.displayName,
+                        role = m.role,
+                        statusNote = m.statusNote,
+                        phoneNumber = m.phoneNumber,
+                        avatarBase64 = m.avatarBase64,
+                        lastSeenMs = m.lastSeenMs,
+                        latitude = m.latitude,
+                        longitude = m.longitude,
+                        locationAccuracy = m.locationAccuracy,
+                        locationUpdatedMs = m.locationUpdatedMs,
+                        bridgeGatewayName = m.bridgeGatewayName,
+                        isOnline = false
+                    )
+                )
+            }
+            recomputeDerivedState()
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun persistPeer(peer: PeerInfo) {
+        try {
+            teamDao.upsert(
+                TeamMemberEntity(
+                    nodeId = peer.nodeId,
+                    displayName = peer.displayName,
+                    role = peer.role,
+                    statusNote = peer.statusNote,
+                    phoneNumber = peer.phoneNumber,
+                    avatarBase64 = peer.avatarBase64,
+                    lastSeenMs = peer.lastSeenMs,
+                    latitude = peer.latitude,
+                    longitude = peer.longitude,
+                    locationAccuracy = peer.locationAccuracy,
+                    locationUpdatedMs = peer.locationUpdatedMs,
+                    bridgeGatewayName = peer.bridgeGatewayName
+                )
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startLocationObserver() {
+        locationObserveJob?.cancel()
+        locationObserveJob = scope.launch {
+            locationTracker.currentFix.collect { fix ->
+                _snapshot.update { it.copy(myLocation = fix) }
+                if (fix != null && started && currentSettings.shareLocation) {
+                    sendPresenceBeat()
+                }
+            }
+        }
+    }
+
+    private fun applyLocationState() {
+        val hasLocPerm = locationTracker.hasLocationPermission()
+        _snapshot.update { it.copy(locationPermissionGranted = hasLocPerm) }
+        if (currentSettings.shareLocation && hasLocPerm) locationTracker.start() else locationTracker.stop()
+    }
+
+    private fun startHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive && started) {
+                markExpiredPeersOffline()
+                sendPresenceBeat()
+                delay(Random.nextLong(13_000L, 20_000L))
+            }
+        }
+    }
+
+    private fun startProfileRefreshLoop() {
+        profileJob?.cancel()
+        profileJob = scope.launch {
+            delay(4_000L)
+            while (isActive && started) {
+                sendProfileBroadcast()
+                delay(Random.nextLong(75_000L, 100_000L))
+            }
+        }
+    }
+
+    private fun markExpiredPeersOffline() {
+        val cutoff = System.currentTimeMillis() - 60_000L
+        knownPeers.entries.forEach { (id, info) ->
+            if (!info.isDirectMesh && info.isOnline && info.lastSeenMs < cutoff) {
+                knownPeers[id] = info.copy(isOnline = false, viaInternet = false, viaMesh = false)
+            }
+        }
+        recomputeDerivedState()
+    }
+
+    private fun applyTransports() {
+        if (currentSettings.internetEnabled) {
+            internetTransport.start(currentKeys.topicHash)
+        } else {
+            internetTransport.stop()
+        }
+
+        if (!currentSettings.meshEnabled) {
+            meshTransport.stop()
+        } else if (!hasNearbyPermissions()) {
+            _snapshot.update {
+                it.copy(
+                    meshState = MeshState.NEEDS_PERMISSION,
+                    meshStatusNote = "Tap to allow Bluetooth & Wi-Fi relay."
+                )
+            }
+        } else if (!isBluetoothEnabled() && !isWifiEnabled()) {
+            _snapshot.update {
+                it.copy(
+                    meshState = MeshState.NEEDS_RADIOS,
+                    meshStatusNote = "Turn on Bluetooth or Wi-Fi for offline relay."
+                )
+            }
+        } else {
+            meshTransport.start(
+                serviceId = currentKeys.serviceId,
+                nodeId = currentSettings.nodeId,
+                displayName = currentSettings.displayName.ifBlank { "Phone" }
+            )
+        }
+        recomputeDerivedState()
+    }
+
+    private fun refreshHardwareStatus() {
+        val hasNet = hasActiveInternet()
+        val btOn = isBluetoothEnabled()
+        val wifiOn = isWifiEnabled()
+        val locOn = isLocationEnabled()
+        val permsOk = hasNearbyPermissions()
+        val locPermOk = locationTracker.hasLocationPermission()
+        val gmsOk = meshTransport.isPlayServicesAvailable()
+
+        _snapshot.update {
+            it.copy(
+                hasDeviceInternet = hasNet,
+                bluetoothOn = btOn,
+                wifiOn = wifiOn,
+                locationOn = locOn,
+                permissionsGranted = permsOk,
+                locationPermissionGranted = locPermOk,
+                playServicesAvailable = gmsOk
+            )
+        }
+        recomputeDerivedState()
+    }
+
+    private fun recomputeDerivedState() {
+        val s = _snapshot.value
+        val directList = directEndpoints.map { ep ->
+            knownPeers[ep.nodeId]?.copy(isDirectMesh = true, viaMesh = true, hopsAway = 1, isOnline = true)
+                ?: PeerInfo(
+                    nodeId = ep.nodeId,
+                    displayName = ep.displayName,
+                    viaMesh = true,
+                    lastSeenMs = System.currentTimeMillis(),
+                    hopsAway = 1,
+                    isDirectMesh = true,
+                    isOnline = true
+                )
+        }
+        val allList = knownPeers.values.sortedWith(
+            compareByDescending<PeerInfo> { it.isOnline }
+                .thenByDescending { it.isDirectMesh }
+                .thenByDescending { it.viaInternet }
+                .thenBy { it.displayName }
+        )
+
+        val bridgeActive = s.internetState == InternetState.ONLINE && directList.isNotEmpty()
+        val activeGateway = if (s.internetState != InternetState.ONLINE) {
+            directList.firstOrNull { it.peerHasInternet }?.displayName ?: ""
+        } else ""
+
+        val ruleText = when {
+            bridgeActive -> "You are bridging ${directList.size} nearby offline phone${if (directList.size == 1) "" else "s"} ↔ Internet"
+            activeGateway.isNotBlank() -> "No internet here · Reaching team through $activeGateway (Bridge)"
+            s.internetState == InternetState.ONLINE && allList.any { it.isOnline && it.viaInternet } ->
+                "Connected to remote team via encrypted Internet Bridge"
+            directList.size >= 2 ->
+                "Offline mesh relay active across ${directList.size} direct links (up to 7 hops)"
+            directList.size == 1 ->
+                "Direct offline link active · Voice, chat & photos ready"
+            s.internetState == InternetState.ONLINE ->
+                "Internet Bridge ready · Scanning nearby Bluetooth & Wi-Fi"
+            s.meshState == MeshState.SCANNING ->
+                "Offline mode · Scanning nearby team phones automatically"
+            else ->
+                "Waiting for nearby radios or internet connection"
+        }
+
+        val issues = buildList {
+            if (!s.permissionsGranted && currentSettings.meshEnabled) {
+                add(
+                    ReadinessIssue(
+                        id = "perms",
+                        title = "Allow radio permissions",
+                        explanation = "Needed for mic talk, live map, and offline Bluetooth/Wi-Fi relay.",
+                        actionLabel = "Grant",
+                        actionType = ReadinessAction.REQUEST_PERMISSIONS
+                    )
+                )
+            }
+            if (s.permissionsGranted && currentSettings.meshEnabled && !s.bluetoothOn && s.playServicesAvailable) {
+                add(
+                    ReadinessIssue(
+                        id = "bt",
+                        title = "Bluetooth is off",
+                        explanation = "Turn on Bluetooth to discover nearby offline phones automatically.",
+                        actionLabel = "Turn On",
+                        actionType = ReadinessAction.ENABLE_BLUETOOTH
+                    )
+                )
+            }
+            if (currentSettings.meshEnabled && !s.wifiOn && s.playServicesAvailable) {
+                add(
+                    ReadinessIssue(
+                        id = "wifi",
+                        title = "Wi-Fi radio is off",
+                        explanation = "No router needed — Wi-Fi Direct speeds up photos & voice.",
+                        actionLabel = "Settings",
+                        actionType = ReadinessAction.ENABLE_WIFI
+                    )
+                )
+            }
+            if ((currentSettings.shareLocation || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) && !s.locationOn) {
+                add(
+                    ReadinessIssue(
+                        id = "loc",
+                        title = "Location is off",
+                        explanation = "Turn on Location to share your live pin on the team map.",
+                        actionLabel = "Enable",
+                        actionType = ReadinessAction.ENABLE_LOCATION
+                    )
+                )
+            }
+        }
+
+        _snapshot.update {
+            it.copy(
+                directMeshPeers = directList,
+                allPeers = allList,
+                isBridgeActive = bridgeActive,
+                activeGatewayName = activeGateway,
+                activeRoutingRule = ruleText,
+                readinessIssues = issues
+            )
+        }
+    }
+
+    private fun buildRouteSummary(env: RelayEnvelope, fromInternet: Boolean): String {
+        return when {
+            fromInternet && env.routeTrail.size > 1 ->
+                "Bridged: ${env.routeTrail.joinToString(" → ")} → Net"
+            fromInternet -> "Internet Bridge"
+            env.hops > 0 ->
+                "Relay (${env.hops + 1} hops): ${env.routeTrail.joinToString(" → ")}"
+            else -> "Direct Nearby Mesh"
+        }
+    }
+
+    private fun emitPulse(
+        label: String,
+        fromMesh: Boolean,
+        toMesh: Boolean,
+        fromInternet: Boolean,
+        toInternet: Boolean
+    ) {
+        _snapshot.update {
+            it.copy(
+                lastPulse = LiveRoutePulse(
+                    id = pulseCounter.getAndIncrement(),
+                    label = label,
+                    fromMesh = fromMesh,
+                    toMesh = toMesh,
+                    fromInternet = fromInternet,
+                    toInternet = toInternet,
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun saveClipBytes(id: String, adpcm: ByteArray): File {
+        val file = File(clipsDir, "$id.adpcm")
+        try {
+            file.writeBytes(adpcm)
+        } catch (_: Exception) {
+        }
+        return file
+    }
+
+    private fun savePhotoBytes(id: String, bytes: ByteArray): File {
+        val file = File(photosDir, "$id.jpg")
+        try {
+            file.writeBytes(bytes)
+        } catch (_: Exception) {
+        }
+        return file
+    }
+
+    private suspend fun pruneOldClips() {
+        try {
+            clipDao.pruneToLatest(60)
+            val keepIds = clipDao.getAllIds().toSet()
+            clipsDir.listFiles()?.forEach { file ->
+                if (file.nameWithoutExtension !in keepIds) file.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun pruneOldPhotos() {
+        try {
+            chatDao.pruneToLatest(250)
+            val keepIds = chatDao.getAllIds().toSet()
+            photosDir.listFiles()?.forEach { file ->
+                if (file.nameWithoutExtension !in keepIds) file.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hasActiveInternet(): Boolean {
+        return try {
+            val active = connectivityManager.activeNetwork ?: return false
+            val caps = connectivityManager.getNetworkCapabilities(active) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isBluetoothEnabled(): Boolean {
+        return try {
+            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter: BluetoothAdapter? = bm?.adapter
+            adapter?.isEnabled == true
+        } catch (_: SecurityException) {
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isWifiEnabled(): Boolean {
+        return try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isLocationEnabled(): Boolean {
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lm?.isLocationEnabled == true
+            } else {
+                @Suppress("DEPRECATION")
+                lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+                    lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun registerMonitors() {
+        if (receiversRegistered) return
+        try {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivityManager.registerNetworkCallback(req, networkCallback)
+            val filter = IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+                addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+                addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(radioStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                context.registerReceiver(radioStateReceiver, filter)
+            }
+            receiversRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterMonitors() {
+        if (!receiversRegistered) return
+        try {
+            connectivityManager.unregisterNetworkCallback(networkCallback)
+            context.unregisterReceiver(radioStateReceiver)
+        } catch (_: Exception) {
+        }
+        receiversRegistered = false
+    }
+
+    companion object {
+        const val TEAM_THREAD_ID = "TEAM"
+    }
+}
