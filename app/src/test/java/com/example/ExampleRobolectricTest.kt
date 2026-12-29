@@ -77,4 +77,53 @@ class ExampleRobolectricTest {
     assertTrue(decoded?.isFinal == true)
     assertEquals("node-b", decoded?.recipientId)
   }
+
+  @Test
+  fun `update checker parses custom manifest and github releases json`() {
+    val customJson = """
+      {
+        "versionCode": 210,
+        "versionName": "2.1",
+        "downloadUrl": "https://example.com/relaytalk-2.1.apk",
+        "changelog": "Faster alarm pickup",
+        "announcementId": "ann-2026-1",
+        "announcementText": "Welcome to RelayTalk 2.0!"
+      }
+    """.trimIndent()
+    val parsedCustom = com.example.core.UpdateChecker.parseManifestJson(customJson, 200)
+    assertNotNull(parsedCustom)
+    assertEquals(210, parsedCustom?.versionCode)
+    assertEquals("2.1", parsedCustom?.versionName)
+    assertEquals("https://example.com/relaytalk-2.1.apk", parsedCustom?.downloadUrl)
+    assertEquals("ann-2026-1", parsedCustom?.announcementId)
+
+    val ghJson = """
+      {
+        "tag_name": "v2.2.0",
+        "html_url": "https://github.com/org/repo/releases/tag/v2.2.0",
+        "body": "Bug fixes and Bangla polish",
+        "assets": [
+          { "name": "notes.txt", "browser_download_url": "https://example.com/notes.txt" },
+          { "name": "RelayTalk-2.2.apk", "browser_download_url": "https://example.com/RelayTalk-2.2.apk" }
+        ]
+      }
+    """.trimIndent()
+    val parsedGh = com.example.core.UpdateChecker.parseManifestJson(ghJson, 200)
+    assertNotNull(parsedGh)
+    assertEquals("2.2.0", parsedGh?.versionName)
+    assertEquals("https://example.com/RelayTalk-2.2.apk", parsedGh?.downloadUrl)
+    assertTrue((parsedGh?.versionCode ?: 0) > 200)
+  }
+
+  @Test
+  fun `locale manager wraps bangla and english string resources`() {
+    val base = ApplicationProvider.getApplicationContext<Context>()
+    val enCtx = com.example.core.LocaleManager.wrapContext(base, "en")
+    val bnCtx = com.example.core.LocaleManager.wrapContext(base, "bn")
+    assertEquals("Radio", enCtx.getString(R.string.nav_radio))
+    assertEquals("রেডিও", bnCtx.getString(R.string.nav_radio))
+    assertEquals("GPS বন্ধ", bnCtx.getString(R.string.gps_off_badge))
+    assertTrue(bnCtx is android.content.ContextWrapper)
+    assertTrue((bnCtx as android.content.ContextWrapper).baseContext === base)
+  }
 }

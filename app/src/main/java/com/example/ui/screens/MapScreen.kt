@@ -111,6 +111,7 @@ fun MapScreen(
     onClearTrail: () -> Unit,
     onCopyCoords: (String) -> Unit,
     onRequestPermissions: () -> Unit,
+    onVisibilityChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -160,7 +161,9 @@ fun MapScreen(
     }
 
     DisposableEffect(Unit) {
+        onVisibilityChanged(true)
         onDispose {
+            onVisibilityChanged(false)
             mapViewRef?.onDetach()
         }
     }
@@ -374,16 +377,17 @@ fun MapScreen(
 
                                 // Teammate pins
                                 peersWithLocation.forEach { peer ->
-                                    val hex = when (peer.connectionBadge) {
-                                        ConnectionBadge.DIRECT_MESH, ConnectionBadge.MESH_RELAY -> "#1E8E3E"
-                                        ConnectionBadge.BRIDGED -> "#E37400"
-                                        ConnectionBadge.INTERNET -> "#1A73E8"
-                                        ConnectionBadge.OFFLINE -> "#5F6368"
+                                    val hex = when {
+                                        peer.isGpsOffWhileOnline -> "#D97706"
+                                        peer.connectionBadge == ConnectionBadge.DIRECT_MESH || peer.connectionBadge == ConnectionBadge.MESH_RELAY -> "#1E8E3E"
+                                        peer.connectionBadge == ConnectionBadge.BRIDGED -> "#E37400"
+                                        peer.connectionBadge == ConnectionBadge.INTERNET -> "#1A73E8"
+                                        else -> "#5F6368"
                                     }
                                     val m = Marker(map).apply {
                                         position = GeoPoint(peer.latitude!!, peer.longitude!!)
                                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                                        title = peer.displayName
+                                        title = if (peer.isGpsOffWhileOnline) "${peer.displayName} (GPS OFF)" else peer.displayName
                                         val distText = if (myLoc != null) {
                                             val d = GeoUtils.distanceMeters(
                                                 myLoc.latitude, myLoc.longitude,
@@ -395,7 +399,11 @@ fun MapScreen(
                                             )
                                             "${GeoUtils.formatDistance(d)} ${GeoUtils.cardinalDirection(b)} · "
                                         } else ""
-                                        snippet = "${distText}${peer.statusNote}"
+                                        snippet = if (peer.isGpsOffWhileOnline) {
+                                            "GPS OFF · Last known ${formatRelativeAge(peer.locationUpdatedMs ?: peer.lastSeenMs)}"
+                                        } else {
+                                            "${distText}${peer.statusNote}"
+                                        }
                                         icon = makePinDrawable(context, AndroidColor.parseColor(hex))
                                         setOnMarkerClickListener { marker, _ ->
                                             selectedPeer = peer
@@ -693,9 +701,29 @@ fun MapScreen(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
+                                        if (peer.isGpsOffWhileOnline) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(Color(0xFFFFF4E5))
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.gps_off_badge),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color(0xFFB26A00)
+                                                )
+                                            }
+                                        }
                                         ConnectionBadgePill(peer.connectionBadge)
                                     }
-                                    val sub = buildString {
+                                    val sub = if (peer.isGpsOffWhileOnline) {
+                                        stringResource(
+                                            R.string.gps_off_last_known,
+                                            formatRelativeAge(peer.locationUpdatedMs ?: peer.lastSeenMs)
+                                        )
+                                    } else buildString {
                                         peer.locationAccuracy?.let { append("±${it.toInt()}m · ") }
                                         if (peer.satellitesUsed > 0) append("${peer.satellitesUsed} sats · ")
                                         append(formatRelativeAge(peer.locationUpdatedMs ?: peer.lastSeenMs))
@@ -703,7 +731,7 @@ fun MapScreen(
                                     Text(
                                         text = sub,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (peer.isGpsOffWhileOnline) Color(0xFFB26A00) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )

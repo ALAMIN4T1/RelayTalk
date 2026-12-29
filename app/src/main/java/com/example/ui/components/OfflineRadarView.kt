@@ -226,11 +226,12 @@ fun OfflineRadarView(
                 val py = centerY + (r * sin(relRad)).toFloat() - blipSizePx / 2f
                 val isSelected = peer.nodeId == selectedPeerId
 
-                val blipColor = when (peer.connectionBadge) {
-                    ConnectionBadge.DIRECT_MESH, ConnectionBadge.MESH_RELAY -> colors.mesh
-                    ConnectionBadge.BRIDGED -> colors.gateway
-                    ConnectionBadge.INTERNET -> colors.bridge
-                    ConnectionBadge.OFFLINE -> MaterialTheme.colorScheme.outline
+                val blipColor = when {
+                    peer.isGpsOffWhileOnline -> Color(0xFFD97706)
+                    peer.connectionBadge == ConnectionBadge.DIRECT_MESH || peer.connectionBadge == ConnectionBadge.MESH_RELAY -> colors.mesh
+                    peer.connectionBadge == ConnectionBadge.BRIDGED -> colors.gateway
+                    peer.connectionBadge == ConnectionBadge.INTERNET -> colors.bridge
+                    else -> MaterialTheme.colorScheme.outline
                 }
 
                 Box(
@@ -246,16 +247,16 @@ fun OfflineRadarView(
                         modifier = Modifier
                             .size(if (isSelected) 34.dp else 28.dp)
                             .clip(CircleShape)
-                            .background(blipColor)
+                            .background(if (peer.isGpsOffWhileOnline) blipColor.copy(alpha = 0.65f) else blipColor)
                             .border(
-                                width = if (isSelected) 2.5.dp else 1.5.dp,
-                                color = if (isSelected) colors.gateway else Color.White,
+                                width = if (isSelected || peer.isGpsOffWhileOnline) 2.5.dp else 1.5.dp,
+                                color = if (isSelected) colors.gateway else if (peer.isGpsOffWhileOnline) Color(0xFFFEF3C7) else Color.White,
                                 shape = CircleShape
                             ),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = peer.displayName.take(2).uppercase(),
+                            text = if (peer.isGpsOffWhileOnline) "!" else peer.displayName.take(2).uppercase(),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,

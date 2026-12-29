@@ -17,7 +17,10 @@ enum class PacketType(val wire: String) {
     CHAT("chat"),
     PHOTO("photo"),
     CALL_PING("call_ping"),
-    ADMIN_CMD("admin_cmd");
+    ADMIN_CMD("admin_cmd"),
+    ALARM("alarm"),
+    ALARM_ACK("alarm_ack"),
+    CHANNEL_CONFIG("channel_cfg");
 
     companion object {
         fun fromWire(value: String): PacketType =
@@ -60,6 +63,41 @@ enum class GpsMode(val label: String, val hint: String) {
     HIGH_ACCURACY("High GPS", "3s updates · 1m precision"),
     BALANCED("Balanced", "10s updates · saves battery")
 }
+
+enum class PowerMode(
+    val label: String,
+    val heartbeatMinMs: Long,
+    val heartbeatMaxMs: Long,
+    val profileMinMs: Long,
+    val profileMaxMs: Long,
+    val gpsIntervalMs: Long
+) {
+    PERFORMANCE("Performance", 12_000L, 18_000L, 70_000L, 95_000L, 3_000L),
+    BALANCED_ECO("Balanced Eco", 28_000L, 40_000L, 130_000L, 165_000L, 10_000L),
+    ULTRA_SAVER("Ultra Saver", 52_000L, 68_000L, 210_000L, 260_000L, 25_000L)
+}
+
+enum class AppLanguage(val code: String, val nativeLabel: String) {
+    ENGLISH("en", "English"),
+    BANGLA("bn", "বাংলা");
+
+    companion object {
+        fun fromCode(code: String): AppLanguage =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: ENGLISH
+    }
+}
+
+data class AlarmAlert(
+    val id: String,
+    val senderId: String,
+    val senderName: String,
+    val message: String,
+    val timestampMs: Long,
+    val routeSummary: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val acknowledgedBy: List<String> = emptyList()
+)
 
 data class LocationFix(
     val latitude: Double,
@@ -280,10 +318,13 @@ data class PeerInfo(
     val speedMps: Float? = null,
     val bearingDeg: Float? = null,
     val satellitesUsed: Int = 0,
+    val gpsEnabled: Boolean = true,
+    val locationPermissionGranted: Boolean = true,
     val isOnline: Boolean = true,
     val isAdmin: Boolean = false
 ) {
     val hasLocation: Boolean get() = latitude != null && longitude != null
+    val isGpsOffWhileOnline: Boolean get() = isOnline && (!gpsEnabled || !locationPermissionGranted)
 
     val connectionBadge: ConnectionBadge
         get() = when {
@@ -368,7 +409,16 @@ data class RadioSnapshot(
     val isMutedByAdmin: Boolean = false,
     val isChannelMutedByAdmin: Boolean = false,
     val mutedNodeIds: Set<String> = emptySet(),
-    val adminNotice: String = ""
+    val adminNotice: String = "",
+    val powerMode: PowerMode = PowerMode.BALANCED_ECO,
+    val activeAlarm: AlarmAlert? = null,
+    val lastSentAlarmId: String = "",
+    val lastAlarmAckNames: List<String> = emptyList(),
+    val accountRole: AccountRole = AccountRole.CREW,
+    val pinnedLink: PinnedLink = PinnedLink(),
+    val schedule: OperatingSchedule = OperatingSchedule(),
+    val scheduleActive: Boolean = true,
+    val scheduleReasonLabel: String = "Always Active (24/7)"
 ) {
     val isChannelBusyByOther: Boolean get() = activeSpeakerId.isNotBlank()
     val isTxBlockedByAdmin: Boolean get() = !isGroupAdmin && (isMutedByAdmin || isChannelMutedByAdmin)

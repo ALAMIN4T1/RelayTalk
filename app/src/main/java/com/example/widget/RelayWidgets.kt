@@ -7,13 +7,14 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.widget.RemoteViews
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.RelayTalkApp
 import com.example.core.AdminAction
 import com.example.core.GeoUtils
+import com.example.core.PowerMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +24,7 @@ object RelayWidgetContract {
     const val ACTION_TOGGLE_TALK = "com.example.widget.ACTION_TOGGLE_TALK"
     const val ACTION_REFRESH_GPS = "com.example.widget.ACTION_REFRESH_GPS"
     const val EXTRA_OPEN_TAB = "extra_open_tab"
+    const val EXTRA_TRIGGER_ALARM = "extra_trigger_alarm"
 }
 
 class RelayRadioWidgetProvider : AppWidgetProvider() {
@@ -120,9 +122,17 @@ object RelayWidgetUpdater {
             val canOverride = busyByOther && (snap?.isGroupAdmin == true)
             val blockedByAdmin = snap?.isTxBlockedByAdmin == true
             val blockedByCall = snap?.isInExternalCall == true
+            val hasActiveAlarm = snap?.activeAlarm != null
             val myLoc = snap?.myLocation
+            val gpsOff = snap != null && (!snap.locationOn || !snap.locationPermissionGranted)
+            val pwrShort = when (snap?.powerMode ?: PowerMode.BALANCED_ECO) {
+                PowerMode.PERFORMANCE -> "MAX"
+                PowerMode.BALANCED_ECO -> "ECO"
+                PowerMode.ULTRA_SAVER -> "SAVE"
+            }
 
             val titleText = when {
+                hasActiveAlarm -> "URGENT ALARM!"
                 isRecording -> "LIVE · Transmitting"
                 blockedByCall -> "Muted · Phone Call"
                 blockedByAdmin -> "Muted by Admin"
@@ -133,28 +143,30 @@ object RelayWidgetUpdater {
 
             val gpsText = buildString {
                 append("$onlineCount/20 peers")
-                if (myLoc != null) {
-                    val quality = GeoUtils.gpsQualityLabel(myLoc.accuracyMeters, myLoc.satellitesUsed)
-                    append(" · GPS ±${myLoc.accuracyMeters.toInt()}m ($quality)")
-                    if (snap.gnssSatellitesUsed > 0) append(" · ${snap.gnssSatellitesUsed} sats")
-                } else {
-                    append(" · GPS acquiring…")
+                when {
+                    gpsOff -> append(" · GPS OFF")
+                    myLoc != null -> {
+                        val quality = GeoUtils.gpsQualityLabel(myLoc.accuracyMeters, myLoc.satellitesUsed)
+                        append(" · GPS ±${myLoc.accuracyMeters.toInt()}m ($quality)")
+                        if (snap.gnssSatellitesUsed > 0) append(" · ${snap.gnssSatellitesUsed}s")
+                    }
+                    else -> append(" · GPS standby")
                 }
             }
 
             val pttCircleRes = when {
-                isRecording -> R.drawable.widget_ptt_circle_red
-                canOverride || busyByOther -> R.drawable.widget_ptt_circle_amber
-                blockedByAdmin || blockedByCall -> R.drawable.widget_ptt_circle_amber
+                hasActiveAlarm || isRecording -> R.drawable.widget_ptt_circle_red
+                canOverride || busyByOther || blockedByAdmin || blockedByCall -> R.drawable.widget_ptt_circle_amber
                 else -> R.drawable.widget_ptt_circle_blue
             }
             val pttIconRes = if (isRecording) R.drawable.ic_widget_stop else R.drawable.ic_widget_mic
             val statusPillBg = when {
-                isRecording -> R.drawable.widget_bg_pill_red
+                hasActiveAlarm || isRecording -> R.drawable.widget_bg_pill_red
                 onlineCount > 0 && !busyByOther && !blockedByAdmin -> R.drawable.widget_bg_pill_green
                 else -> R.drawable.widget_bg_pill_blue
             }
             val statusPillText = when {
+                hasActiveAlarm -> "OPEN ALERT"
                 isRecording -> "TAP TO STOP"
                 canOverride -> "OVERRIDE"
                 blockedByCall -> "IN CALL"
@@ -162,11 +174,14 @@ object RelayWidgetUpdater {
                 busyByOther -> "BUSY"
                 else -> "TAP TO TALK"
             }
-            val statusPillInk = when {
-                isRecording -> Color.parseColor("#A50E0E")
-                onlineCount > 0 && !busyByOther && !blockedByAdmin -> Color.parseColor("#137333")
-                else -> Color.parseColor("#174EA6")
-            }
+            val statusPillInk = ContextCompat.getColor(
+                context,
+                when {
+                    hasActiveAlarm || isRecording -> R.color.widget_pill_red_ink
+                    onlineCount > 0 && !busyByOther && !blockedByAdmin -> R.color.widget_pill_green_ink
+                    else -> R.color.widget_pill_blue_ink
+                }
+            )
 
             val toggleTalkIntent = PendingIntent.getBroadcast(
                 context,
@@ -184,14 +199,14 @@ object RelayWidgetUpdater {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val alarmIntent = openTabPending(context, "RADIO", 9206, triggerAlarm = true)
 
-            // Update 4x2 Live Radio widget instances
             val radioIds = appWidgetManager.getAppWidgetIds(
                 ComponentName(context, RelayRadioWidgetProvider::class.java)
             )
             radioIds.forEach { id ->
                 val views = RemoteViews(context.packageName, R.layout.widget_relay_radio).apply {
-                    setTextViewText(R.id.widget_channel_label, "RELAYTALK · $prefsChannel")
+                    setTextViewText(R.id.widget_channel_label, "RELAYTALK · $prefsChannel · $pwrShort")
                     setTextViewText(R.id.widget_status_title, titleText)
                     setTextViewText(R.id.widget_gps_line, gpsText)
                     setInt(R.id.widget_ptt_button, "setBackgroundResource", pttCircleRes)
@@ -202,18 +217,18 @@ object RelayWidgetUpdater {
                     setOnClickPendingIntent(R.id.widget_btn_map, openTabPending(context, "MAP", 9202))
                     setOnClickPendingIntent(R.id.widget_btn_team, openTabPending(context, "TEAM", 9203))
                     setOnClickPendingIntent(R.id.widget_btn_chat, openTabPending(context, "CHAT", 9204))
+                    setOnClickPendingIntent(R.id.widget_btn_alarm, alarmIntent)
                     setOnClickPendingIntent(R.id.widget_btn_gps, refreshGpsIntent)
                 }
                 appWidgetManager.updateAppWidget(id, views)
             }
 
-            // Update 2x2 Quick PTT widget instances
             val pttIds = appWidgetManager.getAppWidgetIds(
                 ComponentName(context, RelayQuickPttWidgetProvider::class.java)
             )
             pttIds.forEach { id ->
                 val views = RemoteViews(context.packageName, R.layout.widget_quick_ptt).apply {
-                    setTextViewText(R.id.quick_widget_channel, "$prefsChannel · $onlineCount")
+                    setTextViewText(R.id.quick_widget_channel, "$prefsChannel · $onlineCount · $pwrShort")
                     setInt(R.id.quick_widget_ptt_btn, "setBackgroundResource", pttCircleRes)
                     setImageViewResource(R.id.quick_widget_ptt_icon, pttIconRes)
                     setTextViewText(R.id.quick_widget_status, statusPillText)
@@ -228,10 +243,16 @@ object RelayWidgetUpdater {
         }
     }
 
-    private fun openTabPending(context: Context, tabName: String, reqCode: Int): PendingIntent {
+    private fun openTabPending(
+        context: Context,
+        tabName: String,
+        reqCode: Int,
+        triggerAlarm: Boolean = false
+    ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(RelayWidgetContract.EXTRA_OPEN_TAB, tabName)
+            if (triggerAlarm) putExtra(RelayWidgetContract.EXTRA_TRIGGER_ALARM, true)
         }
         return PendingIntent.getActivity(
             context,

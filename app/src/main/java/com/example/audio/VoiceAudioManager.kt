@@ -10,6 +10,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.PowerManager
 import android.os.VibrationEffect
@@ -117,9 +119,22 @@ class VoiceAudioManager(
     private val _isInExternalCall = MutableStateFlow(false)
     val isInExternalCall: StateFlow<Boolean> = _isInExternalCall.asStateFlow()
 
+    private val _isAlarmRinging = MutableStateFlow(false)
+    val isAlarmRinging: StateFlow<Boolean> = _isAlarmRinging.asStateFlow()
+
+    private val _isMicTesting = MutableStateFlow(false)
+    val isMicTesting: StateFlow<Boolean> = _isMicTesting.asStateFlow()
+
+    private val _micTestLevel = MutableStateFlow(0f)
+    val micTestLevel: StateFlow<Float> = _micTestLevel.asStateFlow()
+
     private var recordJob: Job? = null
+    private var micTestJob: Job? = null
+    private var alarmSirenJob: Job? = null
     private var activeRecorder: AudioRecord? = null
     private var activeTrack: AudioTrack? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
 
     private var liveTrack: AudioTrack? = null
     private var liveStreamId: String? = null
@@ -133,10 +148,14 @@ class VoiceAudioManager(
     private var audioFocusHeld = false
     private var modeChangedListener: Any? = null
 
-    @Volatile
-    private var cancelRequested = false
-    @Volatile
-    private var stopRequested = false
+    @Volatile private var cancelRequested = false
+    @Volatile private var stopRequested = false
+    @Volatile private var micGain: Float = 1.3f
+    @Volatile private var noiseSuppressionEnabled: Boolean = true
+    @Volatile private var echoCancellationEnabled: Boolean = true
+    @Volatile private var speakerphoneMode: Boolean = true
+    @Volatile private var alarmVolumePercent: Int = 100
+    @Volatile private var voiceVolumePercent: Int = 85
 
     private val playbackQueue = Channel<PlaybackRequest>(Channel.UNLIMITED)
     private val liveChunkQueue = Channel<LiveChunkPlaybackRequest>(Channel.UNLIMITED)
@@ -221,14 +240,139 @@ class VoiceAudioManager(
     }
 
     fun boostVolume() {
+        applyVoiceVolumePercent(85)
+    }
+
+    fun updateAudioStudioConfig(
+        micGain: Float,
+        noiseSuppression: Boolean,
+        echoCancellation: Boolean,
+        speakerphone: Boolean,
+        alarmVolumePercent: Int,
+        voiceVolumePercent: Int
+    ) {
+        this.micGain = micGain.coerceIn(0.5f, 3.0f)
+        this.noiseSuppressionEnabled = noiseSuppression
+        this.echoCancellationEnabled = echoCancellation
+        this.speakerphoneMode = speakerphone
+        this.alarmVolumePercent = alarmVolumePercent.coerceIn(20, 100)
+        this.voiceVolumePercent = voiceVolumePercent.coerceIn(10, 100)
+        applySpeakerRouting()
+    }
+
+    fun applyVoiceVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(10, 100)
+        voiceVolumePercent = clamped
         try {
-            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val target = (max * 0.85f).toInt().coerceIn(1, max)
+            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val target = ((max * clamped) / 100f).toInt().coerceIn(1, max)
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
             refreshVolumeState()
         } catch (_: Exception) {
-            // Safe ignore on restricted devices
         }
+    }
+
+    fun applyAlarmVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(20, 100)
+        alarmVolumePercent = clamped
+        try {
+            val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM).coerceAtLeast(1)
+            val target = ((max * clamped) / 100f).toInt().coerceIn(1, max)
+            audioManager.setStreamVolume(AudioManager.STREAM_ALARM, target, 0)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applySpeakerRouting() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val targetType = if (speakerphoneMode) {
+                    android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                } else {
+                    android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                val device = audioManager.availableCommunicationDevices.firstOrNull { it.type == targetType }
+                if (device != null) audioManager.setCommunicationDevice(device)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = speakerphoneMode
+            }
+        }
+    }
+
+    private fun attachAudioEffects(sessionId: Int) {
+        releaseAudioEffects()
+        if (noiseSuppressionEnabled) {
+            runCatching {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                }
+            }
+        }
+        if (echoCancellationEnabled) {
+            runCatching {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                }
+            }
+        }
+    }
+
+    private fun releaseAudioEffects() {
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+    }
+
+    fun startMicTest() {
+        if (_isMicTesting.value || _isRecording.value || !hasMicPermission()) return
+        _isMicTesting.value = true
+        micTestJob = scope.launch {
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(1024)
+            var rec: AudioRecord? = null
+            try {
+                rec = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf
+                )
+                if (rec.state != AudioRecord.STATE_INITIALIZED) return@launch
+                attachAudioEffects(rec.audioSessionId)
+                val buf = ShortArray((minBuf / 2).coerceAtLeast(320))
+                rec.startRecording()
+                while (isActive && _isMicTesting.value && !_isRecording.value) {
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        var sumSq = 0.0
+                        val g = micGain
+                        for (i in 0 until read) {
+                            val s = applyMicGain(buf[i], g)
+                            sumSq += s.toDouble() * s.toDouble()
+                        }
+                        val rms = sqrt(sumSq / read) / 14000.0
+                        _micTestLevel.value = rms.toFloat().coerceIn(0.02f, 1f)
+                    } else {
+                        delay(20)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                releaseAudioEffects()
+                runCatching { rec?.stop() }
+                runCatching { rec?.release() }
+                _micTestLevel.value = 0f
+                _isMicTesting.value = false
+            }
+        }
+    }
+
+    fun stopMicTest() {
+        _isMicTesting.value = false
+        micTestJob?.cancel()
+        micTestJob = null
+        _micTestLevel.value = 0f
     }
 
     fun hasMicPermission(): Boolean {
@@ -253,7 +397,8 @@ class VoiceAudioManager(
             return false
         }
 
-        // Stop any playing audio so our mic stays clean while talking
+        // Stop mic test or playing audio so our mic stays clean while talking
+        if (_isMicTesting.value) stopMicTest()
         if (_isPlaying.value) stopPlayback()
 
         cancelRequested = false
@@ -381,6 +526,7 @@ class VoiceAudioManager(
         }
 
         activeRecorder = recorder
+        attachAudioEffects(recorder.audioSessionId)
         val pcmBuffer = ShortArray((minBuf / 2).coerceAtLeast(320))
         val allShorts = ArrayList<Short>(SAMPLE_RATE * 6)
         val pendingChunk = ArrayList<Short>(LIVE_CHUNK_SAMPLES + 512)
@@ -396,9 +542,10 @@ class VoiceAudioManager(
 
                 val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
                 if (read > 0) {
+                    val g = micGain
                     var sumSq = 0.0
                     for (i in 0 until read) {
-                        val s = pcmBuffer[i]
+                        val s = applyMicGain(pcmBuffer[i], g)
                         allShorts.add(s)
                         pendingChunk.add(s)
                         sumSq += s.toDouble() * s.toDouble()
@@ -931,6 +1078,95 @@ class VoiceAudioManager(
         }
     }
 
+    fun startUrgentAlarmSiren() {
+        if (_isAlarmRinging.value) return
+        _isAlarmRinging.value = true
+        alarmSirenJob?.cancel()
+        alarmSirenJob = scope.launch {
+            acquirePlaybackWakeLock()
+            applyAlarmVolumePercent(alarmVolumePercent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                        it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) audioManager.setCommunicationDevice(speaker)
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = true
+                }
+            }
+            val startMs = System.currentTimeMillis()
+            // Repeating Foodpanda-style urgent dual-tone siren on STREAM_ALARM (bypasses silent ringer!)
+            while (isActive && _isAlarmRinging.value && (System.currentTimeMillis() - startMs) < 45_000L) {
+                vibratePulse(320L)
+                playAlarmTone(freqHz = 960.0, durationMs = 200, gain = 0.90f)
+                if (!_isAlarmRinging.value) break
+                playAlarmTone(freqHz = 1320.0, durationMs = 240, gain = 0.92f)
+                delay(110)
+                if (!_isAlarmRinging.value) break
+                playAlarmTone(freqHz = 960.0, durationMs = 200, gain = 0.90f)
+                playAlarmTone(freqHz = 1320.0, durationMs = 260, gain = 0.95f)
+                delay(420)
+            }
+            _isAlarmRinging.value = false
+            applySpeakerRouting()
+            if (!_isPlaying.value) releasePlaybackWakeLock()
+        }
+    }
+
+    fun stopUrgentAlarmSiren() {
+        _isAlarmRinging.value = false
+        alarmSirenJob?.cancel()
+        alarmSirenJob = null
+        applySpeakerRouting()
+        if (!_isPlaying.value) releasePlaybackWakeLock()
+    }
+
+    private fun playAlarmTone(freqHz: Double, durationMs: Int, gain: Float) {
+        try {
+            val sr = 16000
+            val count = (sr * durationMs) / 1000
+            val samples = ShortArray(count)
+            val fadeSamples = (count / 10).coerceAtLeast(1)
+            for (i in 0 until count) {
+                val env = when {
+                    i < fadeSamples -> i.toFloat() / fadeSamples
+                    i > count - fadeSamples -> (count - i).toFloat() / fadeSamples
+                    else -> 1f
+                }
+                // Bright harmonic mix cuts through noisy streets/warehouses cleanly
+                val base = sin(2.0 * PI * freqHz * i / sr)
+                val overtone = 0.35 * sin(2.0 * PI * freqHz * 2.0 * i / sr)
+                val mixed = ((base + overtone) / 1.35 * gain * env).coerceIn(-1.0, 1.0)
+                samples[i] = (mixed * Short.MAX_VALUE).toInt().toShort()
+            }
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(samples.size * 2)
+                .build()
+            track.write(samples, 0, samples.size)
+            track.play()
+            Thread.sleep(durationMs.toLong() + 18L)
+            track.stop()
+            track.release()
+        } catch (_: Exception) {
+        }
+    }
+
     fun release() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             (modeChangedListener as? AudioManager.OnModeChangedListener)?.let {
@@ -941,6 +1177,9 @@ class VoiceAudioManager(
             }
             modeChangedListener = null
         }
+        stopUrgentAlarmSiren()
+        stopMicTest()
+        releaseAudioEffects()
         cancelRecording()
         stopPlayback()
         playbackQueue.close()
@@ -952,5 +1191,15 @@ class VoiceAudioManager(
         const val MAX_DURATION_MS = 15_000L
         // ~320 ms per live voice chunk (1,280 bytes ADPCM -> ultra-fast over Bluetooth & MQTT!)
         const val LIVE_CHUNK_SAMPLES = 2560
+
+        /**
+         * Software microphone gain with smooth tanh soft-clipping limiter so loud shouts
+         * never harshly distort while quiet microphones get boosted clearly.
+         */
+        fun applyMicGain(sample: Short, gain: Float): Short {
+            val scaled = (sample / 32768.0) * gain.coerceIn(0.5f, 3.0f)
+            val limited = kotlin.math.tanh(scaled)
+            return (limited * 32767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
     }
 }

@@ -1,0 +1,94 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private user account profile scoped strictly to the signed-in Google user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "email": { "type": "string", "format": "email", "description": "Verified Google account email." },
+        "displayName": { "type": "string", "description": "User display name (1-40 chars)." },
+        "phoneE164": { "type": "string", "description": "Validated Bangladeshi phone number (+8801[3-9]XXXXXXXX)." },
+        "activeChannelId": { "type": "string", "description": "Currently joined channel document ID." },
+        "role": { "type": "string", "enum": ["ADMIN", "CREW"], "description": "Cached UI hint; authoritative role lives in channel member doc." },
+        "avatarBase64": { "type": "string", "description": "Optional compact profile avatar base64." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set once via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "email", "displayName", "phoneE164", "activeChannelId", "role", "createdAt", "updatedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Shared radio channel configuration, pinned in-app link, and operating schedule.",
+      "type": "object",
+      "properties": {
+        "channelCode": { "type": "string", "description": "Normalized channel code (3-18 chars)." },
+        "channelName": { "type": "string", "description": "Human-friendly channel title (1-40 chars)." },
+        "createdByUid": { "type": "string", "description": "Immutable UID of the Admin who created the channel." },
+        "channelPassphrase": { "type": "string", "description": "End-to-end channel key material (4-64 chars)." },
+        "inviteCode": { "type": "string", "description": "Active Crew invite code." },
+        "pinnedLinkTitle": { "type": "string", "description": "Title of pinned in-app link (0-80 chars)." },
+        "pinnedLinkUrl": { "type": "string", "description": "Validated http/https URL opened in-app (0-500 chars)." },
+        "scheduleEnabled": { "type": "boolean", "description": "Whether automatic on/off schedule is active." },
+        "scheduleStartMin": { "type": "integer", "description": "Daily start minute from midnight (0-1439)." },
+        "scheduleEndMin": { "type": "integer", "description": "Daily end minute from midnight (0-1439)." },
+        "scheduleDaysMask": { "type": "integer", "description": "7-bit weekday bitmask (Mon=1..Sun=64, 0-127)." },
+        "scheduleOverride": { "type": "string", "enum": ["AUTO", "FORCE_ON", "FORCE_OFF"], "description": "Admin manual schedule override." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set once via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["channelCode", "channelName", "createdByUid", "channelPassphrase", "inviteCode", "pinnedLinkTitle", "pinnedLinkUrl", "scheduleEnabled", "scheduleStartMin", "scheduleEndMin", "scheduleDaysMask", "scheduleOverride", "createdAt", "updatedAt"]
+    },
+    "ChannelMember": {
+      "title": "ChannelMember",
+      "description": "Authoritative channel membership and role record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Member Firebase Auth UID matching document ID." },
+        "displayName": { "type": "string", "description": "Member display name (1-40 chars)." },
+        "phoneE164": { "type": "string", "description": "Validated Bangladeshi phone number (+8801[3-9]XXXXXXXX)." },
+        "role": { "type": "string", "enum": ["ADMIN", "CREW"], "description": "Authoritative role enforcing alarm, link, schedule, and location privileges." },
+        "muted": { "type": "boolean", "description": "Admin-controlled mic mute flag." },
+        "status": { "type": "string", "description": "Short availability status." },
+        "inviteCode": { "type": "string", "description": "Optional invite code used when joining as Crew." },
+        "joinedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set once via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "displayName", "phoneE164", "role", "muted", "status", "joinedAt", "updatedAt"]
+    },
+    "ChannelInvite": {
+      "title": "ChannelInvite",
+      "description": "Single-lookup opaque invitation record enabling Crew members to join a channel.",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string", "description": "Target channel document ID." },
+        "channelCode": { "type": "string", "description": "Target channel display code." },
+        "channelName": { "type": "string", "description": "Target channel display name." },
+        "channelPassphrase": { "type": "string", "description": "Channel passphrase transferred to verified invitees." },
+        "createdByUid": { "type": "string", "description": "UID of Admin who issued the invite." },
+        "active": { "type": "boolean", "description": "Whether the invite code can currently be used." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set once via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["channelId", "channelCode", "channelName", "channelPassphrase", "createdByUid", "active", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private authenticated user account profile (email, BD phone, active channel)."
+    },
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Channel metadata, pinned link, and operating hours schedule."
+    },
+    "/channels/{channelId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/ChannelMember" },
+      "description": "Authoritative Admin/Crew membership records for each channel."
+    },
+    "/invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/ChannelInvite" },
+      "description": "Opaque single-document lookup invites allowing Crew onboarding."
+    }
+  }
+}

@@ -24,6 +24,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Mic
@@ -51,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -85,8 +88,10 @@ fun TeamScreen(
     onLocatePeer: (PeerInfo) -> Unit,
     onOpenPrivateTalk: (PeerInfo) -> Unit,
     onOpenPrivateChat: (PeerInfo) -> Unit,
+    onSendAlarmToPeer: (PeerInfo) -> Unit = {},
     onAdminToggleMutePeer: (PeerInfo) -> Unit,
     onEditMyProfile: () -> Unit,
+    onCopyInviteCode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -146,7 +151,47 @@ fun TeamScreen(
                     onClick = onEditMyProfile,
                     modifier = Modifier.testTag("team_edit_profile_button")
                 ) {
-                    Text("My Profile")
+                    Text("Console")
+                }
+            }
+
+            if (settings.inviteCode.isNotBlank()) {
+                Surface(
+                    color = colors.gatewaySoft.copy(alpha = 0.7f),
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, colors.gateway.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("team_invite_code_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Crew Invite Code",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.gateway
+                            )
+                            Text(
+                                text = settings.inviteCode,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onCopyInviteCode,
+                            modifier = Modifier.testTag("team_copy_invite_button")
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.cd_copy_invite), modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy")
+                        }
+                    }
                 }
             }
 
@@ -341,6 +386,20 @@ fun TeamScreen(
                                                 Text("MUTED", style = MaterialTheme.typography.labelSmall, color = colors.fault)
                                             }
                                         }
+                                        if (peer.isGpsOffWhileOnline) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(Color(0xFFFFF4E5))
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.gps_off_badge),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color(0xFFB26A00)
+                                                )
+                                            }
+                                        }
                                         ConnectionBadgePill(peer.connectionBadge)
                                     }
                                     val desc = buildString {
@@ -500,6 +559,22 @@ fun TeamScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("Chat / Photo", maxLines = 1)
                     }
+                }
+
+                // Quick Private Urgent Alarm button
+                OutlinedButton(
+                    onClick = {
+                        selectedPeer = null
+                        onSendAlarmToPeer(peer)
+                    },
+                    border = BorderStroke(1.dp, Color(0xFFD93025).copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sheet_send_alarm_button")
+                ) {
+                    Icon(Icons.Rounded.Campaign, contentDescription = null, tint = Color(0xFFD93025), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.alarm_send_title), color = Color(0xFFD93025))
                 }
 
                 // Group Admin Moderation Control

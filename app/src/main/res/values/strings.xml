@@ -6,11 +6,15 @@
     <string name="nav_team">Team</string>
     <string name="nav_chat">Chat</string>
     <string name="nav_setup">Setup</string>
+    <string name="nav_account">Account</string>
+    <string name="nav_console">Console</string>
     <string name="notification_channel_name">RelayTalk Active Radio</string>
     <string name="notification_channel_desc">Keeps nearby mesh and internet bridge connected while running.</string>
     <string name="notification_title">RelayTalk Active</string>
     <string name="notification_stop">Stop</string>
     <string name="ptt_hold_to_talk">Hold to talk</string>
+    <string name="ptt_tap_to_talk">Tap to talk</string>
+    <string name="ptt_live_talking">Live — talking</string>
     <string name="cd_ptt_button">Push to talk button. Hold to record and release to send voice message.</string>
     <string name="cd_replay_clip">Replay voice clip</string>
     <string name="cd_stop_playback">Stop playback</string>
@@ -29,9 +33,74 @@
     <string name="status_internet_connecting">Connecting…</string>
     <string name="status_internet_off">Internet OFF</string>
     <string name="widget_radio_label">RelayTalk Live Radio</string>
-    <string name="widget_radio_desc">Live channel status, GPS telemetry, quick PTT, and shortcuts to Map, Team, and Chat.</string>
+    <string name="widget_radio_desc">Live channel status, GPS telemetry, urgent alarm, quick PTT, and shortcuts.</string>
     <string name="widget_ptt_label">RelayTalk Quick PTT</string>
     <string name="widget_ptt_desc">Compact one-tap Push-to-Talk button for your home screen.</string>
     <string name="cd_widget_ptt">Toggle live push to talk</string>
     <string name="cd_widget_gps_refresh">Refresh GPS fix and share with team</string>
+
+    <!-- RelayTalk 2.0: Urgent Dispatch Alarm -->
+    <string name="alarm_button">Alarm</string>
+    <string name="alarm_send_title">Send Urgent Alarm</string>
+    <string name="alarm_send_hint">Rings loudly on teammates\' phones even on silent or vibrate mode.</string>
+    <string name="alarm_message_placeholder">e.g. New order ready at gate 2</string>
+    <string name="alarm_send_action">Sound Alarm</string>
+    <string name="alarm_cancel">Cancel</string>
+    <string name="alarm_incoming_badge">URGENT DISPATCH ALARM</string>
+    <string name="alarm_acknowledge">Acknowledge</string>
+    <string name="alarm_silence">Silence</string>
+    <string name="alarm_view_pin">View Pin</string>
+    <string name="alarm_ack_count">Acknowledged by %1$d</string>
+
+    <!-- RelayTalk 2.0: GPS OFF Detection -->
+    <string name="gps_off_badge">GPS OFF</string>
+    <string name="gps_off_last_known">GPS OFF · Last known %1$s</string>
+    <string name="gps_off_no_fix">GPS OFF · No location yet</string>
+    <string name="gps_live_badge">GPS LIVE</string>
+
+    <!-- RelayTalk 2.0: Sound & Mic Studio -->
+    <string name="studio_title">Sound &amp; Mic Studio</string>
+    <string name="studio_subtitle">Tune speaker loudness, mic boost, and noise cleanup.</string>
+    <string name="studio_voice_volume">Voice volume</string>
+    <string name="studio_alarm_volume">Urgent alarm volume</string>
+    <string name="studio_mic_gain">Mic boost</string>
+    <string name="studio_noise_suppression">Noise suppression</string>
+    <string name="studio_echo_cancel">Echo cancellation</string>
+    <string name="studio_speaker_mode">Force loudspeaker</string>
+    <string name="studio_test_mic">Test Mic</string>
+    <string name="studio_stop_test">Stop Test</string>
+    <string name="studio_dnd_guide">Allow Alarm Over DND</string>
+
+    <!-- RelayTalk 2.0: Battery & Keep-Alive -->
+    <string name="battery_title">Battery &amp; Keep-Alive</string>
+    <string name="battery_subtitle">Choose power balance and keep Android from stopping background relay.</string>
+    <string name="power_performance">Performance</string>
+    <string name="power_balanced">Balanced Eco</string>
+    <string name="power_ultra">Ultra Saver</string>
+    <string name="battery_unrestricted">Battery: Unrestricted</string>
+    <string name="battery_optimized">Battery: Optimized (tap to fix)</string>
+    <string name="battery_open_settings">Open Battery Settings</string>
+    <string name="oem_tips_title">Auto-Start tips (Samsung / Xiaomi / Oppo / Vivo)</string>
+    <string name="oem_tips_body">Enable Auto-Start, lock RelayTalk in Recents, and set Battery to Unrestricted. Android always requires manual restart after a user Force Stop.</string>
+
+    <!-- RelayTalk 2.0: Updates, Control & Language -->
+    <string name="updates_title">App Language &amp; Updates</string>
+    <string name="language_label">Language</string>
+    <string name="update_url_label">Update JSON or GitHub Releases URL</string>
+    <string name="update_url_hint">Paste your update.json or GitHub API URL for remote updates</string>
+    <string name="update_check_btn">Check Updates</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_current_version">Current version: %1$s</string>
+    <string name="update_available_title">Update available: v%1$s</string>
+    <string name="update_download_btn">Download Update</string>
+    <string name="update_up_to_date">You are on the latest version.</string>
+    <string name="dismiss">Dismiss</string>
+
+    <!-- RelayTalk 2.0: Setup & Radio headers -->
+    <string name="setup_profile_title">Your Profile</string>
+    <string name="setup_channel_title">Team Channel &amp; Security</string>
+    <string name="setup_radios_title">Radios &amp; Offline Range</string>
+    <string name="setup_admin_title">Group Admin Controls</string>
+    <string name="recent_voice_title">Recent Voice</string>
+    <string name="range_physics_note">Phone Wi-Fi/BT relays run ~15–60 m per hop; chain phones or use a hotspot/router for longer reach.</string>
 </resources>

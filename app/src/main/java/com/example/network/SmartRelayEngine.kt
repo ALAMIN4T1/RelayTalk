@@ -22,7 +22,9 @@ import com.example.audio.LiveVoiceChunk
 import com.example.audio.PlaybackRequest
 import com.example.audio.RecordedVoiceClip
 import com.example.audio.VoiceAudioManager
+import com.example.core.AccountRole
 import com.example.core.AdminAction
+import com.example.core.AlarmAlert
 import com.example.core.DerivedTeamKeys
 import com.example.core.EventLogger
 import com.example.core.ImaAdpcmCodec
@@ -32,12 +34,19 @@ import com.example.core.LanState
 import com.example.core.LiveRoutePulse
 import com.example.core.LogCategory
 import com.example.core.MeshState
+import com.example.core.OperatingSchedule
 import com.example.core.PacketType
 import com.example.core.PeerInfo
+import com.example.core.PeerPresenceRegistry
+import com.example.core.PinnedLink
+import com.example.core.PowerMode
 import com.example.core.RadioSnapshot
 import com.example.core.ReadinessAction
 import com.example.core.ReadinessIssue
 import com.example.core.RelayEnvelope
+import com.example.core.SafeUrlValidator
+import com.example.core.ScheduleOverride
+import com.example.core.TransportKind
 import com.example.core.VoiceCrypto
 import com.example.data.AppSettings
 import com.example.data.ChatMessageDao
@@ -106,12 +115,15 @@ class SmartRelayEngine(
         })
     )
 
-    private val knownPeers = ConcurrentHashMap<String, PeerInfo>()
+    private val peerRegistry = PeerPresenceRegistry()
     private val liveReceiveBuffers = ConcurrentHashMap<String, LiveReceiveBuffer>()
     private val packetOriginLanIp = ConcurrentHashMap<String, String>()
     private var directEndpoints: List<DirectMeshEndpoint> = emptyList()
     private var lanPeers: List<LanPeer> = emptyList()
     private val pulseCounter = AtomicLong(1L)
+    @Volatile private var scheduleActive: Boolean = true
+    @Volatile private var scheduleReasonLabel: String = "Always Active (24/7)"
+    var onRemoteChannelConfig: ((PinnedLink, OperatingSchedule) -> Unit)? = null
 
     private class LiveReceiveBuffer(
         val streamId: String,
@@ -173,32 +185,12 @@ class SmartRelayEngine(
         onPeersChanged = { endpoints ->
             directEndpoints = endpoints
             val now = System.currentTimeMillis()
-            for (ep in endpoints) {
-                val existing = knownPeers[ep.nodeId]
-                knownPeers[ep.nodeId] = (existing ?: PeerInfo(
-                    nodeId = ep.nodeId,
-                    displayName = ep.displayName,
-                    viaMesh = true,
-                    viaInternet = false,
-                    lastSeenMs = now,
-                    hopsAway = 1,
-                    isDirectMesh = true,
-                    isOnline = true
-                )).copy(
-                    displayName = ep.displayName,
-                    viaMesh = true,
-                    isDirectMesh = true,
-                    hopsAway = 1,
-                    lastSeenMs = now,
-                    isOnline = true
-                )
-            }
-            val activeIds = endpoints.map { it.nodeId }.toSet()
-            knownPeers.entries.forEach { (id, info) ->
-                if (info.isDirectMesh && id !in activeIds) {
-                    knownPeers[id] = info.copy(isDirectMesh = false)
-                }
-            }
+            peerRegistry.replaceDirectEndpoints(
+                endpoints = endpoints.map { it.nodeId to it.displayName },
+                transport = TransportKind.MESH,
+                nowMs = now,
+                myCanonicalId = currentSettings.nodeId
+            )
             recomputeDerivedState()
             scope.launch {
                 sendPresenceBeat()
@@ -217,34 +209,12 @@ class SmartRelayEngine(
         onSnapshotChanged = { lanSnap ->
             lanPeers = lanSnap.peers
             val now = System.currentTimeMillis()
-            val activeLanIds = lanSnap.peers.map { it.nodeId }.toSet()
-            val activeMeshIds = directEndpoints.map { it.nodeId }.toSet()
-
-            for (lp in lanSnap.peers) {
-                val existing = knownPeers[lp.nodeId]
-                knownPeers[lp.nodeId] = (existing ?: PeerInfo(
-                    nodeId = lp.nodeId,
-                    displayName = lp.displayName,
-                    viaMesh = true,
-                    viaInternet = false,
-                    lastSeenMs = now,
-                    hopsAway = 1,
-                    isDirectMesh = true,
-                    isOnline = true
-                )).copy(
-                    displayName = lp.displayName,
-                    viaMesh = true,
-                    isDirectMesh = true,
-                    hopsAway = 1,
-                    lastSeenMs = now,
-                    isOnline = true
-                )
-            }
-            knownPeers.entries.forEach { (id, info) ->
-                if (info.isDirectMesh && id !in activeLanIds && id !in activeMeshIds) {
-                    knownPeers[id] = info.copy(isDirectMesh = false)
-                }
-            }
+            peerRegistry.replaceDirectEndpoints(
+                endpoints = lanSnap.peers.map { it.nodeId to it.displayName },
+                transport = TransportKind.LAN,
+                nowMs = now,
+                myCanonicalId = currentSettings.nodeId
+            )
             _snapshot.update { s ->
                 s.copy(
                     lanState = lanSnap.state,
@@ -305,8 +275,21 @@ class SmartRelayEngine(
 
     private val radioStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val prevLocOn = _snapshot.value.locationOn
             refreshHardwareStatus()
             if (!started) return
+            if (intent?.action == LocationManager.PROVIDERS_CHANGED_ACTION) {
+                val nowLocOn = _snapshot.value.locationOn
+                if (nowLocOn != prevLocOn) {
+                    logger.log(
+                        LogCategory.SYSTEM,
+                        if (nowLocOn) "GPS turned ON — broadcasting live status." else "GPS turned OFF — alerting team."
+                    )
+                    applyLocationState()
+                    scope.launch { sendPresenceBeat() }
+                }
+                return
+            }
             if (currentSettings.lanEnabled) {
                 lanTransport.nudgeRefresh()
             }
@@ -325,7 +308,7 @@ class SmartRelayEngine(
     fun start(settings: AppSettings) {
         currentSettings = settings
         currentKeys = VoiceCrypto.deriveKeys(settings.channelCode, settings.passphrase)
-        audioManager.setRogerBeepEnabled(settings.rogerBeep)
+        syncAudioAndPower(settings)
 
         if (!started) {
             started = true
@@ -337,13 +320,28 @@ class SmartRelayEngine(
             startProfileRefreshLoop()
             logger.log(
                 LogCategory.SYSTEM,
-                "Smart Radio started on ${VoiceCrypto.normalizeChannel(settings.channelCode)} (live floor lock, auto-status & call mute)."
+                "Smart Radio started on ${VoiceCrypto.normalizeChannel(settings.channelCode)} (v2 dispatch mesh, live floor lock & call mute)."
             )
         }
 
         refreshHardwareStatus()
         applyLocationState()
         applyTransports()
+    }
+
+    private fun syncAudioAndPower(settings: AppSettings) {
+        audioManager.setRogerBeepEnabled(settings.rogerBeep)
+        audioManager.updateAudioStudioConfig(
+            micGain = settings.micGain,
+            noiseSuppression = settings.noiseSuppressionEnabled,
+            echoCancellation = settings.echoCancellationEnabled,
+            speakerphone = settings.speakerphoneMode,
+            alarmVolumePercent = settings.alarmVolumePercent,
+            voiceVolumePercent = settings.voiceVolumePercent
+        )
+        locationTracker.setPowerMode(settings.powerMode)
+        locationTracker.setMode(settings.gpsMode)
+        _snapshot.update { it.copy(powerMode = settings.powerMode, gpsMode = settings.gpsMode) }
     }
 
     fun applySettings(settings: AppSettings) {
@@ -355,19 +353,20 @@ class SmartRelayEngine(
             settings.phoneNumber != currentSettings.phoneNumber ||
             settings.avatarBase64 != currentSettings.avatarBase64
         val locationPrefChanged = settings.shareLocation != currentSettings.shareLocation
-        val gpsModeChanged = settings.gpsMode != currentSettings.gpsMode
+        val powerModeChanged = settings.powerMode != currentSettings.powerMode
         val radioModeChanged = settings.meshRadioMode != currentSettings.meshRadioMode
 
         currentSettings = settings
-        audioManager.setRogerBeepEnabled(settings.rogerBeep)
-        locationTracker.setMode(settings.gpsMode)
-        if (gpsModeChanged) {
-            _snapshot.update { it.copy(gpsMode = settings.gpsMode) }
+        syncAudioAndPower(settings)
+        if (powerModeChanged && started) {
+            startHeartbeat()
+            startProfileRefreshLoop()
+            logger.log(LogCategory.SYSTEM, "Power mode switched to ${settings.powerMode.label}.")
         }
 
         if (channelChanged) {
             currentKeys = VoiceCrypto.deriveKeys(settings.channelCode, settings.passphrase)
-            knownPeers.clear()
+            peerRegistry.clear()
             _snapshot.update {
                 it.copy(
                     isMutedByAdmin = false,
@@ -387,9 +386,25 @@ class SmartRelayEngine(
             logger.log(LogCategory.MESH, "Switching radio mode to ${settings.meshRadioMode.label}...")
             meshTransport.stop()
         }
-        val adminChanged = settings.isGroupAdmin != _snapshot.value.isGroupAdmin
+        val effectiveAdmin = settings.accountRole.isAdmin || settings.isGroupAdmin
+        val adminChanged = effectiveAdmin != _snapshot.value.isGroupAdmin ||
+            settings.accountRole != _snapshot.value.accountRole
         if (adminChanged) {
-            _snapshot.update { it.copy(isGroupAdmin = settings.isGroupAdmin) }
+            _snapshot.update {
+                it.copy(
+                    isGroupAdmin = effectiveAdmin,
+                    accountRole = settings.accountRole,
+                    pinnedLink = settings.pinnedLink,
+                    schedule = settings.operatingSchedule
+                )
+            }
+        } else {
+            _snapshot.update {
+                it.copy(
+                    pinnedLink = settings.pinnedLink,
+                    schedule = settings.operatingSchedule
+                )
+            }
         }
         if (profileChanged && started && currentSettings.lanEnabled) {
             lanTransport.updateIdentity(settings.displayName)
@@ -521,6 +536,14 @@ class SmartRelayEngine(
             val (meshSent, inetSent) = transmitBytes(bytes)
 
             if (chunk.seq == 0) {
+                // Weak-edge pickup boost: duplicate the start packet once after short jitter on offline links
+                if (currentSettings.meshEnabled || currentSettings.lanEnabled) {
+                    scope.launch {
+                        delay(Random.nextLong(115L, 175L))
+                        if (currentSettings.meshEnabled) meshTransport.broadcast(bytes)
+                        if (currentSettings.lanEnabled) lanTransport.broadcast(bytes)
+                    }
+                }
                 val scopePrefix = if (recipientId.isNotBlank()) "Private live to ${recipientName.ifBlank { "teammate" }} · " else "Live · "
                 emitPulse(
                     label = if (meshSent > 0 || inetSent) scopePrefix + formatSendLabel(meshSent, inetSent) else "TX (No link)",
@@ -818,6 +841,9 @@ class SmartRelayEngine(
                 PacketType.CHAT -> handleChat(env, decrypted, fromInternet, fromEndpointId)
                 PacketType.PHOTO -> handlePhoto(env, decrypted, fromInternet, fromEndpointId)
                 PacketType.ADMIN_CMD -> handleAdminCmd(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.ALARM -> handleAlarm(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.ALARM_ACK -> handleAlarmAck(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.CHANNEL_CONFIG -> handleChannelConfig(env, decrypted, fromInternet, fromEndpointId)
             }
             packetOriginLanIp.remove(env.msgId)
         }
@@ -1197,6 +1223,173 @@ class SmartRelayEngine(
         logger.log(LogCategory.AUDIO, "Private call ring from ${env.senderName} ($routeText)")
     }
 
+    fun sendUrgentAlarm(message: String, recipientId: String = "", recipientName: String = "") {
+        if (!currentSettings.accountRole.isAdmin && !currentSettings.isGroupAdmin) {
+            logger.log(LogCategory.SYSTEM, "Blocked alarm send — only Channel Admins can trigger urgent alarms.")
+            return
+        }
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val cleanMsg = message.trim().ifBlank { "Urgent team alert — respond now!" }
+            val myFix = if (currentSettings.shareLocation) locationTracker.currentFix.value else null
+            val payload = JSONObject().apply {
+                put("msg", cleanMsg)
+                if (myFix != null) {
+                    put("lat", myFix.latitude)
+                    put("lng", myFix.longitude)
+                }
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.ALARM,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Dispatch" },
+                recipientId = recipientId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Dispatch" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size + lanPeers.size,
+                isAdmin = currentSettings.isGroupAdmin
+            )
+            val rawBytes = env.toJsonBytes()
+            val (meshSent, inetSent) = transmitBytes(rawBytes)
+            _snapshot.update {
+                it.copy(
+                    lastSentAlarmId = msgId,
+                    lastAlarmAckNames = emptyList()
+                )
+            }
+            // Jittered burst re-send so urgent dispatch alarms pierce busy mesh collisions
+            delay(Random.nextLong(150L, 230L))
+            transmitBytes(rawBytes)
+
+            val target = if (recipientId.isNotBlank()) recipientName.ifBlank { "teammate" } else "TEAM"
+            logger.log(LogCategory.SYSTEM, "URGENT ALARM sent to $target (${formatSendLabel(meshSent, inetSent)}): $cleanMsg")
+            emitPulse(
+                label = "ALARM → $target",
+                fromMesh = false,
+                toMesh = meshSent > 0,
+                fromInternet = false,
+                toInternet = inetSent
+            )
+        }
+    }
+
+    fun acknowledgeActiveAlarm() {
+        val alarm = _snapshot.value.activeAlarm ?: return
+        silenceActiveAlarm()
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val payload = JSONObject().apply {
+                put("aid", alarm.id)
+                put("ackBy", currentSettings.displayName.ifBlank { "Member" })
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.ALARM_ACK,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Member" },
+                recipientId = alarm.senderId,
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Member" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size + lanPeers.size
+            )
+            transmitBytes(env.toJsonBytes())
+            logger.log(LogCategory.SYSTEM, "Acknowledged urgent alarm from ${alarm.senderName}.")
+        }
+    }
+
+    fun silenceActiveAlarm() {
+        audioManager.stopUrgentAlarmSiren()
+        WalkieForegroundService.clearUrgentAlarmNotification(context)
+        _snapshot.update { it.copy(activeAlarm = null) }
+    }
+
+    private suspend fun handleAlarm(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Relay immediately across mesh/LAN/internet so every teammate hears the urgent alarm
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+        if (!env.isAdmin) {
+            logger.log(LogCategory.SYSTEM, "Ignored alarm from non-admin ${env.senderName}.")
+            return
+        }
+        if (env.isPrivate && env.recipientId != currentSettings.nodeId) return
+
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull()
+        val msg = obj?.optString("msg", "")?.trim().orEmpty().ifBlank { "Urgent team alert — respond now!" }
+        val lat = if (obj?.has("lat") == true && !obj.isNull("lat")) obj.optDouble("lat") else null
+        val lng = if (obj?.has("lng") == true && !obj.isNull("lng")) obj.optDouble("lng") else null
+        val routeText = buildRouteSummary(env, fromInternet)
+
+        _snapshot.update {
+            it.copy(
+                activeAlarm = AlarmAlert(
+                    id = env.msgId,
+                    senderId = env.senderId,
+                    senderName = env.senderName,
+                    message = msg,
+                    timestampMs = env.timestampMs,
+                    routeSummary = routeText,
+                    latitude = lat,
+                    longitude = lng
+                )
+            )
+        }
+        audioManager.startUrgentAlarmSiren()
+        WalkieForegroundService.showUrgentAlarmNotification(context, env.senderName, msg)
+        emitPulse("ALARM from ${env.senderName}", !fromInternet, false, fromInternet, false)
+        logger.log(LogCategory.AUDIO, "URGENT ALARM from ${env.senderName} ($routeText): $msg")
+    }
+
+    private fun handleAlarmAck(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+        val alarmId = obj.optString("aid", "")
+        val ackName = obj.optString("ackBy", env.senderName).ifBlank { env.senderName }
+        _snapshot.update { s ->
+            val updateLastSent = alarmId.isNotBlank() && alarmId == s.lastSentAlarmId
+            val nextAckList = if (updateLastSent && ackName !in s.lastAlarmAckNames) {
+                s.lastAlarmAckNames + ackName
+            } else {
+                s.lastAlarmAckNames
+            }
+            val nextActive = s.activeAlarm?.let { active ->
+                if (active.id == alarmId && ackName !in active.acknowledgedBy) {
+                    active.copy(acknowledgedBy = active.acknowledgedBy + ackName)
+                } else active
+            }
+            s.copy(
+                lastAlarmAckNames = nextAckList,
+                activeAlarm = nextActive
+            )
+        }
+        logger.log(LogCategory.RELAY, "Alarm ACK from $ackName.")
+    }
+
+    fun setMapVisible(visible: Boolean) {
+        locationTracker.setMapScreenVisible(visible)
+    }
+
     private suspend fun handleChat(
         env: RelayEnvelope,
         plainBytes: ByteArray,
@@ -1323,6 +1516,8 @@ class SmartRelayEngine(
         val hasInet = meta?.optBoolean("inet", env.hasInternet) ?: env.hasInternet
         val nc = meta?.optInt("nc", env.nearbyCount) ?: env.nearbyCount
         val peerIsAdmin = meta?.optBoolean("adm", env.isAdmin) ?: env.isAdmin
+        val peerGpsOn = if (meta?.has("gpsOn") == true) meta.optBoolean("gpsOn", true) else (hasLat && hasLng)
+        val peerLocPerm = if (meta?.has("locPerm") == true) meta.optBoolean("locPerm", true) else true
 
         val hops = (env.maxTtl - env.ttl).coerceAtLeast(1)
         val isDirect = !fromInternet && env.routeTrail.size <= 1
@@ -1332,36 +1527,49 @@ class SmartRelayEngine(
             env.routeTrail.last()
         } else ""
 
-        val existing = knownPeers[env.senderId]
-        val updated = (existing ?: PeerInfo(
-            nodeId = env.senderId,
-            displayName = env.senderName,
-            lastSeenMs = now
-        )).copy(
-            displayName = env.senderName,
-            role = if (role.isNotBlank()) role else (existing?.role ?: ""),
-            statusNote = if (statusNote.isNotBlank()) statusNote else (existing?.statusNote ?: "Available"),
-            viaMesh = !fromInternet || (existing?.isDirectMesh == true),
-            viaInternet = fromInternet || (existing?.viaInternet == true),
-            lastSeenMs = now,
-            hopsAway = if (isDirect) 1 else hops,
-            isDirectMesh = (existing?.isDirectMesh == true) || isDirect,
-            peerHasInternet = hasInet,
-            peerNearbyCount = nc,
-            bridgeGatewayName = if (gateway.isNotBlank()) gateway else (existing?.bridgeGatewayName ?: ""),
-            latitude = lat ?: existing?.latitude,
-            longitude = lng ?: existing?.longitude,
-            locationAccuracy = acc ?: existing?.locationAccuracy,
-            locationUpdatedMs = locTs ?: existing?.locationUpdatedMs,
-            altitudeMeters = alt ?: existing?.altitudeMeters,
-            speedMps = spd ?: existing?.speedMps,
-            bearingDeg = brg ?: existing?.bearingDeg,
-            satellitesUsed = sats ?: existing?.satellitesUsed ?: 0,
-            isOnline = true,
-            isAdmin = peerIsAdmin
-        )
-        knownPeers[env.senderId] = updated
-        persistPeer(updated)
+        val transport = when {
+            fromInternet && !hasInet && gateway.isNotBlank() -> TransportKind.BRIDGE
+            fromInternet -> TransportKind.INTERNET
+            packetOriginLanIp.containsKey(env.msgId) -> TransportKind.LAN
+            isDirect -> TransportKind.MESH
+            else -> TransportKind.BRIDGE
+        }
+
+        val updated = peerRegistry.upsertFromPacket(
+            rawSenderId = env.senderId,
+            transport = transport,
+            nowMs = now,
+            myCanonicalId = currentSettings.nodeId
+        ) { existing ->
+            (existing ?: PeerInfo(
+                nodeId = env.senderId,
+                displayName = env.senderName,
+                lastSeenMs = now
+            )).copy(
+                displayName = env.senderName,
+                role = if (role.isNotBlank()) role else (existing?.role ?: ""),
+                statusNote = if (statusNote.isNotBlank()) statusNote else (existing?.statusNote ?: "Available"),
+                hopsAway = if (isDirect) 1 else hops,
+                peerHasInternet = hasInet,
+                peerNearbyCount = nc,
+                bridgeGatewayName = if (gateway.isNotBlank()) gateway else (existing?.bridgeGatewayName ?: ""),
+                latitude = lat ?: existing?.latitude,
+                longitude = lng ?: existing?.longitude,
+                locationAccuracy = acc ?: existing?.locationAccuracy,
+                locationUpdatedMs = locTs ?: existing?.locationUpdatedMs,
+                altitudeMeters = alt ?: existing?.altitudeMeters,
+                speedMps = spd ?: existing?.speedMps,
+                bearingDeg = brg ?: existing?.bearingDeg,
+                satellitesUsed = sats ?: existing?.satellitesUsed ?: 0,
+                gpsEnabled = peerGpsOn,
+                locationPermissionGranted = peerLocPerm,
+                isOnline = true,
+                isAdmin = peerIsAdmin
+            )
+        }
+        if (updated != null) {
+            persistPeer(updated)
+        }
 
         forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
         recomputeDerivedState()
@@ -1375,26 +1583,125 @@ class SmartRelayEngine(
     ) {
         val now = System.currentTimeMillis()
         val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
-        val existing = knownPeers[env.senderId]
-        val updated = (existing ?: PeerInfo(
-            nodeId = env.senderId,
-            displayName = env.senderName,
-            lastSeenMs = now
-        )).copy(
-            displayName = obj.optString("name", env.senderName).ifBlank { env.senderName },
-            role = obj.optString("role", existing?.role ?: ""),
-            statusNote = obj.optString("st", existing?.statusNote ?: "Available").ifBlank { "Available" },
-            phoneNumber = obj.optString("ph", existing?.phoneNumber ?: ""),
-            avatarBase64 = obj.optString("av", existing?.avatarBase64 ?: ""),
-            lastSeenMs = now,
-            isOnline = true,
-            isAdmin = obj.optBoolean("adm", existing?.isAdmin ?: env.isAdmin)
-        )
-        knownPeers[env.senderId] = updated
-        persistPeer(updated)
+        val transport = when {
+            fromInternet -> TransportKind.INTERNET
+            packetOriginLanIp.containsKey(env.msgId) -> TransportKind.LAN
+            else -> TransportKind.MESH
+        }
+        val updated = peerRegistry.upsertFromPacket(
+            rawSenderId = env.senderId,
+            transport = transport,
+            nowMs = now,
+            myCanonicalId = currentSettings.nodeId
+        ) { existing ->
+            (existing ?: PeerInfo(
+                nodeId = env.senderId,
+                displayName = env.senderName,
+                lastSeenMs = now
+            )).copy(
+                displayName = obj.optString("name", env.senderName).ifBlank { env.senderName },
+                role = obj.optString("role", existing?.role ?: ""),
+                statusNote = obj.optString("st", existing?.statusNote ?: "Available").ifBlank { "Available" },
+                phoneNumber = obj.optString("ph", existing?.phoneNumber ?: ""),
+                avatarBase64 = obj.optString("av", existing?.avatarBase64 ?: ""),
+                lastSeenMs = now,
+                isOnline = true,
+                isAdmin = obj.optBoolean("adm", existing?.isAdmin ?: env.isAdmin)
+            )
+        }
+        if (updated != null) {
+            persistPeer(updated)
+        }
 
         forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
         recomputeDerivedState()
+    }
+
+    fun setScheduleActive(active: Boolean, reasonLabel: String) {
+        val changed = scheduleActive != active || scheduleReasonLabel != reasonLabel
+        scheduleActive = active
+        scheduleReasonLabel = reasonLabel
+        if (!changed) return
+        _snapshot.update { it.copy(scheduleActive = active, scheduleReasonLabel = reasonLabel) }
+        if (started) {
+            if (!active) {
+                logger.log(LogCategory.SYSTEM, "System paused by schedule: $reasonLabel")
+                locationTracker.stop()
+                internetTransport.stop()
+                meshTransport.stop()
+                lanTransport.stop()
+            } else {
+                logger.log(LogCategory.SYSTEM, "System resumed by schedule: $reasonLabel")
+                applyLocationState()
+                applyTransports()
+                scope.launch { sendPresenceBeat() }
+            }
+            recomputeDerivedState()
+        }
+    }
+
+    fun resetPeerCache() {
+        peerRegistry.clear()
+        recomputeDerivedState()
+    }
+
+    fun broadcastChannelConfig(pinnedLink: PinnedLink, schedule: OperatingSchedule) {
+        if (!currentSettings.accountRole.isAdmin && !currentSettings.isGroupAdmin) return
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val payload = JSONObject().apply {
+                put("plt", pinnedLink.title.take(80))
+                put("plu", pinnedLink.url.take(500))
+                put("se", schedule.enabled)
+                put("ss", schedule.startMin)
+                put("se2", schedule.endMin)
+                put("sd", schedule.daysMask)
+                put("so", schedule.overrideMode.name)
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.CHANNEL_CONFIG,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Admin" },
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Admin" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size + lanPeers.size,
+                isAdmin = true
+            )
+            transmitBytes(env.toJsonBytes())
+        }
+    }
+
+    private fun handleChannelConfig(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+        if (!env.isAdmin) return
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+        val rawUrl = obj.optString("plu", "")
+        val validUrl = SafeUrlValidator.normalizeAndValidate(rawUrl) ?: ""
+        val link = PinnedLink(
+            title = if (validUrl.isEmpty()) "" else obj.optString("plt", "").take(80),
+            url = validUrl,
+            updatedAtMs = env.timestampMs
+        )
+        val schedule = OperatingSchedule(
+            enabled = obj.optBoolean("se", false),
+            startMin = obj.optInt("ss", 480).coerceIn(0, 1439),
+            endMin = obj.optInt("se2", 1320).coerceIn(0, 1439),
+            daysMask = obj.optInt("sd", OperatingSchedule.ALL_DAYS_MASK).coerceIn(0, 127),
+            overrideMode = ScheduleOverride.fromRaw(obj.optString("so", "AUTO"))
+        )
+        onRemoteChannelConfig?.invoke(link, schedule)
+        logger.log(LogCategory.SYSTEM, "Synced pinned link & schedule from Admin ${env.senderName}.")
     }
 
     private suspend fun handleVoice(
@@ -1527,7 +1834,10 @@ class SmartRelayEngine(
         if (!started) return
         val msgId = UUID.randomUUID().toString()
         seenMessageIds.add(msgId)
-        val fix = if (currentSettings.shareLocation) locationTracker.currentFix.value else null
+        val hasLocPerm = locationTracker.hasLocationPermission()
+        val gpsHardwareOn = isLocationEnabled()
+        val sharingGps = currentSettings.shareLocation && hasLocPerm && gpsHardwareOn
+        val fix = if (sharingGps) locationTracker.currentFix.value else null
         val autoStatus = computeAutoStatus()
         val meta = JSONObject().apply {
             put("name", currentSettings.displayName.ifBlank { "Phone" })
@@ -1536,6 +1846,9 @@ class SmartRelayEngine(
             put("inet", _snapshot.value.internetState == InternetState.ONLINE)
             put("nc", directEndpoints.size + lanPeers.size)
             put("adm", currentSettings.isGroupAdmin)
+            put("gpsOn", sharingGps)
+            put("locPerm", hasLocPerm)
+            put("pwr", currentSettings.powerMode.name.take(3))
             if (fix != null) {
                 put("lat", fix.latitude)
                 put("lng", fix.longitude)
@@ -1599,8 +1912,7 @@ class SmartRelayEngine(
             val saved = teamDao.getAll()
             for (m in saved) {
                 if (m.nodeId == currentSettings.nodeId) continue
-                knownPeers.putIfAbsent(
-                    m.nodeId,
+                peerRegistry.seedOffline(
                     PeerInfo(
                         nodeId = m.nodeId,
                         displayName = m.displayName,
@@ -1615,7 +1927,8 @@ class SmartRelayEngine(
                         locationUpdatedMs = m.locationUpdatedMs,
                         bridgeGatewayName = m.bridgeGatewayName,
                         isOnline = false
-                    )
+                    ),
+                    myCanonicalId = currentSettings.nodeId
                 )
             }
             recomputeDerivedState()
@@ -1688,7 +2001,7 @@ class SmartRelayEngine(
                 gpsMode = currentSettings.gpsMode
             )
         }
-        if (currentSettings.shareLocation && hasLocPerm) locationTracker.start() else locationTracker.stop()
+        if (scheduleActive && currentSettings.shareLocation && hasLocPerm) locationTracker.start() else locationTracker.stop()
     }
 
     fun requestFreshGpsFix(broadcastImmediately: Boolean = true, onDone: ((com.example.core.LocationFix?) -> Unit)? = null) {
@@ -1713,7 +2026,8 @@ class SmartRelayEngine(
             while (isActive && started) {
                 markExpiredPeersOffline()
                 sendPresenceBeat()
-                delay(Random.nextLong(13_000L, 20_000L))
+                val mode = currentSettings.powerMode
+                delay(Random.nextLong(mode.heartbeatMinMs, mode.heartbeatMaxMs))
             }
         }
     }
@@ -1724,22 +2038,24 @@ class SmartRelayEngine(
             delay(4_000L)
             while (isActive && started) {
                 sendProfileBroadcast()
-                delay(Random.nextLong(75_000L, 100_000L))
+                val mode = currentSettings.powerMode
+                delay(Random.nextLong(mode.profileMinMs, mode.profileMaxMs))
             }
         }
     }
 
     private fun markExpiredPeersOffline() {
-        val cutoff = System.currentTimeMillis() - 60_000L
-        knownPeers.entries.forEach { (id, info) ->
-            if (!info.isDirectMesh && info.isOnline && info.lastSeenMs < cutoff) {
-                knownPeers[id] = info.copy(isOnline = false, viaInternet = false, viaMesh = false)
-            }
-        }
         recomputeDerivedState()
     }
 
     private fun applyTransports() {
+        if (!scheduleActive) {
+            internetTransport.stop()
+            lanTransport.stop()
+            meshTransport.stop()
+            recomputeDerivedState()
+            return
+        }
         if (currentSettings.internetEnabled) {
             internetTransport.start(currentKeys.topicHash)
         } else {
@@ -1831,37 +2147,15 @@ class SmartRelayEngine(
 
     private fun recomputeDerivedState() {
         val s = _snapshot.value
-        val directMap = LinkedHashMap<String, PeerInfo>()
-        for (ep in directEndpoints) {
-            directMap[ep.nodeId] = knownPeers[ep.nodeId]?.copy(isDirectMesh = true, viaMesh = true, hopsAway = 1, isOnline = true)
-                ?: PeerInfo(
-                    nodeId = ep.nodeId,
-                    displayName = ep.displayName,
-                    viaMesh = true,
-                    lastSeenMs = System.currentTimeMillis(),
-                    hopsAway = 1,
-                    isDirectMesh = true,
-                    isOnline = true
-                )
+        val internetTimeoutMs = when (currentSettings.powerMode) {
+            PowerMode.PERFORMANCE -> 60_000L
+            PowerMode.BALANCED_ECO -> 95_000L
+            PowerMode.ULTRA_SAVER -> 150_000L
         }
-        for (lp in lanPeers) {
-            directMap[lp.nodeId] = knownPeers[lp.nodeId]?.copy(isDirectMesh = true, viaMesh = true, hopsAway = 1, isOnline = true)
-                ?: PeerInfo(
-                    nodeId = lp.nodeId,
-                    displayName = lp.displayName,
-                    viaMesh = true,
-                    lastSeenMs = lp.lastSeenMs,
-                    hopsAway = 1,
-                    isDirectMesh = true,
-                    isOnline = true
-                )
-        }
-        val directList = directMap.values.toList()
-        val allList = knownPeers.values.sortedWith(
-            compareByDescending<PeerInfo> { it.isOnline }
-                .thenByDescending { it.isDirectMesh }
-                .thenByDescending { it.viaInternet }
-                .thenBy { it.displayName }
+        val (directList, allList) = peerRegistry.materializeSnapshot(
+            nowMs = System.currentTimeMillis(),
+            internetTimeoutMs = internetTimeoutMs,
+            myCanonicalId = currentSettings.nodeId
         )
 
         val bridgeActive = s.internetState == InternetState.ONLINE && directList.isNotEmpty()
@@ -1945,10 +2239,15 @@ class SmartRelayEngine(
                 allPeers = allList,
                 isBridgeActive = bridgeActive,
                 activeGatewayName = activeGateway,
-                activeRoutingRule = ruleText,
-                readinessIssues = issues,
+                activeRoutingRule = if (scheduleActive) ruleText else scheduleReasonLabel,
+                readinessIssues = if (scheduleActive) issues else emptyList(),
                 autoStatusLabel = computeAutoStatus(),
-                isGroupAdmin = currentSettings.isGroupAdmin
+                isGroupAdmin = currentSettings.accountRole.isAdmin || currentSettings.isGroupAdmin,
+                accountRole = currentSettings.accountRole,
+                pinnedLink = currentSettings.pinnedLink,
+                schedule = currentSettings.operatingSchedule,
+                scheduleActive = scheduleActive,
+                scheduleReasonLabel = scheduleReasonLabel
             )
         }
     }

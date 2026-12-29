@@ -7,6 +7,8 @@ import android.net.Uri
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -36,19 +38,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Radio
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Radio
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,35 +63,54 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import com.example.R
+import com.example.auth.attemptAutoSignIn
+import com.example.auth.findActivity
 import com.example.core.IncomingCallAlert
+import com.example.core.LocaleManager
 import com.example.core.PeerInfo
 import com.example.core.ReadinessAction
 import com.example.core.ReadinessIssue
-import com.example.ui.components.GlobalFloatingPttOverlay
+import com.example.ui.components.AdminPinnedLinkDialog
+import com.example.ui.components.AnnouncementBanner
+import com.example.ui.components.InAppPinnedLinkViewer
+import com.example.ui.components.SendAlarmDialog
+import com.example.ui.components.UpdateAvailableBanner
+import com.example.ui.components.UrgentAlarmOverlay
+import com.example.ui.screens.AccountRegistrationScreen
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.GoogleSignInScreen
 import com.example.ui.screens.MapScreen
 import com.example.ui.screens.PrivateTalkScreen
 import com.example.ui.screens.RadioScreen
@@ -96,18 +120,24 @@ import com.example.ui.theme.RadioTheme
 
 private data class NavItem(
     val tab: AppTab,
-    val label: String,
+    val labelRes: Int,
     val activeIcon: ImageVector,
     val inactiveIcon: ImageVector,
     val testTag: String
 )
 
-private val navItems = listOf(
-    NavItem(AppTab.RADIO, "Radio", Icons.Rounded.Radio, Icons.Outlined.Radio, "nav_radio"),
-    NavItem(AppTab.MAP, "Map", Icons.Rounded.Map, Icons.Outlined.Map, "nav_map"),
-    NavItem(AppTab.TEAM, "Team", Icons.Rounded.Group, Icons.Outlined.Group, "nav_team"),
-    NavItem(AppTab.CHAT, "Chat", Icons.AutoMirrored.Rounded.Chat, Icons.AutoMirrored.Outlined.Chat, "nav_chat"),
-    NavItem(AppTab.SETUP, "Setup", Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_setup")
+private val adminNavItems = listOf(
+    NavItem(AppTab.RADIO, R.string.nav_radio, Icons.Rounded.Radio, Icons.Outlined.Radio, "nav_radio"),
+    NavItem(AppTab.MAP, R.string.nav_map, Icons.Rounded.Map, Icons.Outlined.Map, "nav_map"),
+    NavItem(AppTab.TEAM, R.string.nav_team, Icons.Rounded.Group, Icons.Outlined.Group, "nav_team"),
+    NavItem(AppTab.CHAT, R.string.nav_chat, Icons.AutoMirrored.Rounded.Chat, Icons.AutoMirrored.Outlined.Chat, "nav_chat"),
+    NavItem(AppTab.SETUP, R.string.nav_console, Icons.Rounded.AdminPanelSettings, Icons.Outlined.AdminPanelSettings, "nav_console")
+)
+
+private val crewNavItems = listOf(
+    NavItem(AppTab.RADIO, R.string.nav_radio, Icons.Rounded.Radio, Icons.Outlined.Radio, "nav_radio"),
+    NavItem(AppTab.CHAT, R.string.nav_chat, Icons.AutoMirrored.Rounded.Chat, Icons.AutoMirrored.Outlined.Chat, "nav_chat"),
+    NavItem(AppTab.SETUP, R.string.nav_account, Icons.Rounded.Person, Icons.Outlined.Person, "nav_account")
 )
 
 @Composable
@@ -115,7 +145,9 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
     val context = LocalContext.current
     val activity = context as? Activity
     val colors = RadioTheme.colors
+    val scope = rememberCoroutineScope()
 
+    val authState by viewModel.authState.collectAsStateWithLifecycle()
     val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
     val activePrivateCallPeerId by viewModel.activePrivateCallPeerId.collectAsStateWithLifecycle()
     val activeChatThreadId by viewModel.activeChatThreadId.collectAsStateWithLifecycle()
@@ -140,6 +172,59 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val needsMicPrompt by viewModel.needsMicPermissionPrompt.collectAsStateWithLifecycle()
     val allMandatoryPermissionsGranted by viewModel.allMandatoryPermissionsGranted.collectAsStateWithLifecycle()
+    val showSendAlarmDialog by viewModel.showSendAlarmDialog.collectAsStateWithLifecycle()
+    val alarmTargetPeer by viewModel.alarmTargetPeer.collectAsStateWithLifecycle()
+    val activePinnedLinkViewer by viewModel.activePinnedLinkViewer.collectAsStateWithLifecycle()
+    val showPinnedLinkDialog by viewModel.showPinnedLinkDialog.collectAsStateWithLifecycle()
+    val isCheckingUpdates by viewModel.isCheckingUpdates.collectAsStateWithLifecycle()
+    val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
+    val remoteAnnouncement by viewModel.remoteAnnouncement.collectAsStateWithLifecycle()
+    val updateStatusText by viewModel.updateStatusText.collectAsStateWithLifecycle()
+    val isMicTesting by viewModel.isMicTesting.collectAsStateWithLifecycle()
+    val micTestLevel by viewModel.micTestLevel.collectAsStateWithLifecycle()
+
+    // Preserve Activity/Lifecycle owners across LocaleManager ContextWrapper switch.
+    val baseConfiguration = LocalConfiguration.current
+    val activityResultRegistryOwner = LocalActivityResultRegistryOwner.current
+    val onBackPressedDispatcherOwner = LocalOnBackPressedDispatcherOwner.current
+    val viewModelStoreOwner = LocalViewModelStoreOwner.current
+    val localizedConfig = remember(settings.languageCode, baseConfiguration) {
+        LocaleManager.buildConfiguration(context, settings.languageCode)
+    }
+    val localizedContext = remember(context, settings.languageCode, baseConfiguration) {
+        LocaleManager.wrapContext(context, settings.languageCode)
+    }
+
+    val providedValues = buildList {
+        add(LocalContext provides localizedContext)
+        add(LocalConfiguration provides localizedConfig)
+        if (activityResultRegistryOwner != null) {
+            add(LocalActivityResultRegistryOwner provides activityResultRegistryOwner)
+        }
+        if (onBackPressedDispatcherOwner != null) {
+            add(LocalOnBackPressedDispatcherOwner provides onBackPressedDispatcherOwner)
+        }
+        if (viewModelStoreOwner != null) {
+            add(LocalViewModelStoreOwner provides viewModelStoreOwner)
+        }
+    }.toTypedArray()
+
+    // Attempt silent Credential Manager sign-in once when landing unauthenticated.
+    val hostActivity = remember(context) { context.findActivity() }
+    val credentialManager = remember(hostActivity, context) {
+        CredentialManager.create(hostActivity ?: context)
+    }
+    LaunchedEffect(Unit) {
+        if (authState is AuthSessionState.NeedsGoogleSignIn) {
+            attemptAutoSignIn(
+                context = hostActivity ?: context,
+                credentialManager = credentialManager,
+                onAuthSuccess = viewModel::onGoogleAuthSuccess,
+                onUnauthenticated = {},
+                scope = scope
+            )
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -151,9 +236,7 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -162,8 +245,10 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
         viewModel.onPermissionsResult()
     }
 
-    LaunchedEffect(Unit) {
-        permissionLauncher.launch(viewModel.requiredPermissions())
+    LaunchedEffect(authState is AuthSessionState.Ready) {
+        if (authState is AuthSessionState.Ready) {
+            permissionLauncher.launch(viewModel.requiredPermissions())
+        }
     }
 
     LaunchedEffect(needsMicPrompt) {
@@ -190,342 +275,494 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
         }
     }
 
-    BackHandler(enabled = activePrivateCallPeerId == null && activeTab != AppTab.RADIO) {
-        viewModel.selectTab(AppTab.RADIO)
-    }
-
-    val handleReadinessAction: (ReadinessIssue) -> Unit = { issue ->
-        when (issue.actionType) {
-            ReadinessAction.REQUEST_PERMISSIONS -> permissionLauncher.launch(viewModel.requiredPermissions())
-            ReadinessAction.ENABLE_BLUETOOTH -> {
-                runCatching {
-                    context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                }.onFailure {
-                    runCatching { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
-                }
-            }
-            ReadinessAction.ENABLE_WIFI -> runCatching { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
-            ReadinessAction.ENABLE_LOCATION -> runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
-        }
-    }
-
-    val inPrivateCall = activePrivateCallPeerId != null
-    val activePrivatePeer = remember(activePrivateCallPeerId, snapshot.allPeers, incomingCallAlert) {
-        val targetId = activePrivateCallPeerId ?: return@remember null
-        snapshot.allPeers.firstOrNull { it.nodeId == targetId } ?: PeerInfo(
-            nodeId = targetId,
-            displayName = incomingCallAlert?.takeIf { it.callerId == targetId }?.callerName ?: "Teammate",
-            statusNote = "Connecting...",
-            lastSeenMs = System.currentTimeMillis(),
-            isOnline = true
-        )
-    }
-
-    if (!allMandatoryPermissionsGranted) {
-        MandatoryPermissionsGate(
-            onGrantPermissions = { permissionLauncher.launch(viewModel.requiredPermissions()) },
-            onOpenAppSettings = {
-                runCatching {
-                    val intent = Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", context.packageName, null)
-                    )
-                    context.startActivity(intent)
-                }
-            }
-        )
-        return
-    }
-
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
-
-        Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing,
-            containerColor = MaterialTheme.colorScheme.background,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            bottomBar = {
-                if (!useRail && !inPrivateCall) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 1.dp
+    CompositionLocalProvider(*providedValues) {
+        key(settings.languageCode) {
+            when (val auth = authState) {
+                AuthSessionState.Loading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background),
+                        contentAlignment = Alignment.Center
                     ) {
-                        navItems.forEach { item ->
-                            val selected = activeTab == item.tab
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { viewModel.selectTab(item.tab) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) item.activeIcon else item.inactiveIcon,
-                                        contentDescription = item.label
-                                    )
-                                },
-                                label = { Text(item.label) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = colors.bridge,
-                                    selectedTextColor = colors.bridge,
-                                    indicatorColor = colors.bridgeSoft,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                modifier = Modifier.testTag(item.testTag)
-                            )
-                        }
-                    }
-                }
-            }
-        ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                if (useRail && !inPrivateCall) {
-                    NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
-                        navItems.forEach { item ->
-                            val selected = activeTab == item.tab
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { viewModel.selectTab(item.tab) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) item.activeIcon else item.inactiveIcon,
-                                        contentDescription = item.label
-                                    )
-                                },
-                                label = { Text(item.label) },
-                                colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = colors.bridge,
-                                    selectedTextColor = colors.bridge,
-                                    indicatorColor = colors.bridgeSoft
-                                ),
-                                modifier = Modifier.testTag(item.testTag)
-                            )
-                        }
+                        CircularProgressIndicator(color = colors.bridge)
                     }
                 }
 
-                Box(modifier = Modifier.weight(1f)) {
-                    if (activePrivatePeer != null) {
-                        val privateClips = remember(recentClips, activePrivatePeer.nodeId) {
-                            recentClips.filter { it.peerId == activePrivatePeer.nodeId }
-                        }
-                        PrivateTalkScreen(
-                            peer = activePrivatePeer,
-                            myLocation = snapshot.myLocation,
-                            privateClips = privateClips,
-                            isRecording = isRecording,
-                            isVolumePttHeld = isVolumePttHeld,
-                            volumePttEnabled = settings.volumePttEnabled,
-                            talkMode = settings.talkMode,
-                            isInExternalCall = snapshot.isInExternalCall,
-                            channelBusyByName = if (snapshot.isChannelBusyByOther && !isRecording) {
-                                snapshot.activeSpeakerName.ifBlank { "Teammate" }
-                            } else "",
-                            recordingElapsedMs = recordingElapsedMs,
-                            liveAmplitude = liveAmplitude,
-                            isPlaying = isPlaying,
-                            isLiveReceiving = isLiveReceiving,
-                            playingClipId = playingClipId,
-                            playingProgress = playingProgress,
-                            onBack = viewModel::closePrivateTalk,
-                            onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
-                            onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
-                            onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
-                            onSelectTalkMode = viewModel::setTalkMode,
-                            onRingPeer = { viewModel.ringPeer(activePrivatePeer) },
-                            onOpenChat = { viewModel.openPrivateChat(activePrivatePeer) },
-                            onLocatePeer = { viewModel.locateMemberOnMap(activePrivatePeer) },
-                            onReplayClip = viewModel::replayClip,
-                            onStopPlayback = viewModel::stopPlayback
-                        )
-                    } else {
-                        AnimatedContent(
-                            targetState = activeTab,
-                            transitionSpec = { fadeIn() togetherWith fadeOut() },
-                            label = "tab_switch"
-                        ) { tab ->
-                            when (tab) {
-                                AppTab.RADIO -> RadioScreen(
-                                    settings = settings,
-                                    snapshot = snapshot,
-                                    isRecording = isRecording,
-                                    isVolumePttHeld = isVolumePttHeld,
-                                    recordingElapsedMs = recordingElapsedMs,
-                                    liveAmplitude = liveAmplitude,
-                                    isPlaying = isPlaying,
-                                    isLiveReceiving = isLiveReceiving,
-                                    playingClipId = playingClipId,
-                                    playingSenderName = playingSenderName,
-                                    playingProgress = playingProgress,
-                                    lowVolumeWarning = lowVolumeWarning,
-                                    lastClip = recentClips.firstOrNull { !it.isPrivate } ?: recentClips.firstOrNull(),
-                                    lastCrash = lastCrash,
-                                    onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
-                                    onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
-                                    onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
-                                    onSelectTalkMode = viewModel::setTalkMode,
-                                    onReplayClip = viewModel::replayClip,
-                                    onStopPlayback = viewModel::stopPlayback,
-                                    onBoostVolume = viewModel::boostVolume,
-                                    onOpenMap = { viewModel.selectTab(AppTab.MAP) },
-                                    onOpenTeam = { viewModel.selectTab(AppTab.TEAM) },
-                                    onOpenProfile = { viewModel.selectTab(AppTab.SETUP) },
-                                    onReadinessAction = handleReadinessAction,
-                                    onCopyCrash = {
-                                        lastCrash?.let {
-                                            viewModel.copyToClipboard("RelayTalk Crash", it, "Crash report copied")
-                                        }
-                                    },
-                                    onDismissCrash = viewModel::dismissCrash
-                                )
+                is AuthSessionState.NeedsGoogleSignIn -> {
+                    GoogleSignInScreen(
+                        languageCode = settings.languageCode,
+                        errorText = auth.error,
+                        onSelectLanguage = viewModel::setLanguageCode,
+                        onAuthSuccess = viewModel::onGoogleAuthSuccess,
+                        onAuthError = viewModel::onGoogleAuthError
+                    )
+                }
 
-                                AppTab.MAP -> MapScreen(
-                                    settings = settings,
-                                    snapshot = snapshot,
-                                    focusedPeerId = focusedPeerId,
-                                    onConsumeFocus = viewModel::consumeFocusedPeer,
-                                    onOpenPrivateTalk = viewModel::openPrivateTalk,
-                                    onOpenPrivateChat = viewModel::openPrivateChat,
-                                    onRefresh = viewModel::refreshRadios,
-                                    onRequestFreshFix = viewModel::requestFreshGpsFix,
-                                    onToggleGpsMode = viewModel::setGpsMode,
-                                    onShareMyGpsPin = { viewModel.shareMyGpsPin() },
-                                    onClearTrail = viewModel::clearGpsTrail,
-                                    onCopyCoords = { coords ->
-                                        viewModel.copyToClipboard("RelayTalk GPS", coords, "Coordinates copied")
-                                    },
-                                    onRequestPermissions = { permissionLauncher.launch(viewModel.requiredPermissions()) }
-                                )
+                is AuthSessionState.NeedsRegistration -> {
+                    AccountRegistrationScreen(
+                        email = auth.email,
+                        initialName = auth.displayName,
+                        languageCode = settings.languageCode,
+                        isSubmitting = auth.isSubmitting,
+                        errorText = auth.error,
+                        onCreateChannel = viewModel::registerCreateChannel,
+                        onJoinWithInvite = viewModel::registerJoinWithInvite,
+                        onSignOut = { viewModel.signOutAccount(context) }
+                    )
+                }
 
-                                AppTab.TEAM -> TeamScreen(
-                                    settings = settings,
-                                    snapshot = snapshot,
-                                    onLocatePeer = viewModel::locateMemberOnMap,
-                                    onOpenPrivateTalk = viewModel::openPrivateTalk,
-                                    onOpenPrivateChat = viewModel::openPrivateChat,
-                                    onAdminToggleMutePeer = viewModel::adminToggleMutePeer,
-                                    onEditMyProfile = { viewModel.selectTab(AppTab.SETUP) }
-                                )
-
-                                AppTab.CHAT -> ChatScreen(
-                                    peers = snapshot.allPeers,
-                                    activeThreadId = activeChatThreadId,
-                                    allMessages = allChatMessages,
-                                    clips = recentClips,
-                                    logs = logs,
-                                    lastCrash = lastCrash,
-                                    isPlaying = isPlaying,
-                                    playingClipId = playingClipId,
-                                    playingProgress = playingProgress,
-                                    onSelectThread = viewModel::selectChatThread,
-                                    onSendText = viewModel::sendChatText,
-                                    onSendPhoto = viewModel::sendChatPhoto,
-                                    onClearThread = viewModel::clearChatThread,
-                                    onOpenPrivateTalk = viewModel::openPrivateTalk,
-                                    onReplayClip = viewModel::replayClip,
-                                    onStopPlayback = viewModel::stopPlayback,
-                                    onDeleteClip = viewModel::deleteClip,
-                                    onClearAllClips = viewModel::clearAllClips,
-                                    onCopyLogs = {
-                                        viewModel.copyToClipboard(
-                                            "RelayTalk Diagnostics",
-                                            viewModel.exportLogs(),
-                                            "Logs copied to clipboard"
+                is AuthSessionState.Ready -> {
+                    key(auth.uid) {
+                        if (!allMandatoryPermissionsGranted) {
+                            MandatoryPermissionsGate(
+                                onGrantPermissions = { permissionLauncher.launch(viewModel.requiredPermissions()) },
+                                onOpenAppSettings = {
+                                    runCatching {
+                                        val intent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)
                                         )
-                                    },
-                                    onClearLogs = viewModel::clearLogs,
-                                    onCopyCrash = {
-                                        lastCrash?.let {
-                                            viewModel.copyToClipboard("RelayTalk Crash", it, "Crash report copied")
-                                        }
-                                    },
-                                    onDismissCrash = viewModel::dismissCrash
+                                        context.startActivity(intent)
+                                    }
+                                }
+                            )
+                        } else {
+                            val isAdmin = auth.role.isAdmin
+                            val navItems = if (isAdmin) adminNavItems else crewNavItems
+                            val inPrivateCall = activePrivateCallPeerId != null
+                            val activePrivatePeer = remember(activePrivateCallPeerId, snapshot.allPeers, incomingCallAlert) {
+                                val targetId = activePrivateCallPeerId ?: return@remember null
+                                snapshot.allPeers.firstOrNull { it.nodeId == targetId } ?: PeerInfo(
+                                    nodeId = targetId,
+                                    displayName = incomingCallAlert?.takeIf { it.callerId == targetId }?.callerName ?: "Teammate",
+                                    statusNote = "Connecting...",
+                                    lastSeenMs = System.currentTimeMillis(),
+                                    isOnline = true
                                 )
+                            }
 
-                                AppTab.SETUP -> SetupScreen(
-                                    settings = settings,
-                                    snapshot = snapshot,
-                                    autoStatusLabel = snapshot.autoStatusLabel,
-                                    onSaveProfile = viewModel::saveProfile,
-                                    onPickProfilePhoto = viewModel::updateProfilePhoto,
-                                    onClearProfilePhoto = viewModel::clearProfilePhoto,
-                                    onSaveChannel = viewModel::saveChannel,
-                                    onCopyInviteCode = {
-                                        val code = viewModel.generateInviteCode()
-                                        viewModel.copyToClipboard("RelayTalk Invite", code, "Invite code copied")
-                                    },
-                                    onApplyInviteCode = viewModel::applyInviteCode,
-                                    onToggleInternet = viewModel::setInternetEnabled,
-                                    onToggleMesh = viewModel::setMeshEnabled,
-                                    onToggleLan = viewModel::setLanEnabled,
-                                    onOpenHotspotSettings = {
+                            val handleReadinessAction: (ReadinessIssue) -> Unit = { issue ->
+                                when (issue.actionType) {
+                                    ReadinessAction.REQUEST_PERMISSIONS -> permissionLauncher.launch(viewModel.requiredPermissions())
+                                    ReadinessAction.ENABLE_BLUETOOTH -> {
                                         runCatching {
-                                            val intent = Intent(Intent.ACTION_MAIN).apply {
-                                                setClassName("com.android.settings", "com.android.settings.TetherSettings")
-                                            }
-                                            context.startActivity(intent)
+                                            context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
                                         }.onFailure {
-                                            runCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                                            runCatching { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
                                         }
-                                    },
-                                    onOpenWifiSettings = {
-                                        runCatching { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
-                                    },
-                                    onToggleShareLocation = viewModel::setShareLocation,
-                                    onToggleVolumePtt = viewModel::setVolumePttEnabled,
-                                    onToggleRogerBeep = viewModel::setRogerBeep,
-                                    onToggleKeepScreenOn = viewModel::setKeepScreenOn,
-                                    onTogglePocketRelay = viewModel::setPocketRelayMode,
-                                    onToggleAutoPlay = viewModel::setAutoPlayIncoming,
-                                    onSelectTalkMode = viewModel::setTalkMode,
-                                    onSelectMeshRadioMode = viewModel::setMeshRadioMode,
-                                    onUnlockAdmin = viewModel::unlockAdmin,
-                                    onLockAdmin = viewModel::lockAdmin,
-                                    onUpdateAdminPin = viewModel::updateAdminPin,
-                                    onAdminToggleMuteAll = viewModel::adminToggleMuteAll,
-                                    onAdminReleaseFloor = viewModel::adminReleaseFloor,
-                                    onSelectTheme = viewModel::setThemeMode
-                                )
+                                    }
+                                    ReadinessAction.ENABLE_WIFI -> runCatching { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                                    ReadinessAction.ENABLE_LOCATION -> runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                                }
+                            }
+
+                            BackHandler(
+                                enabled = activePinnedLinkViewer == null && activePrivateCallPeerId == null && activeTab != AppTab.RADIO
+                            ) {
+                                viewModel.selectTab(AppTab.RADIO)
+                            }
+
+                            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                val useRail = maxWidth >= 600.dp
+
+                                Scaffold(
+                                    contentWindowInsets = WindowInsets.safeDrawing,
+                                    containerColor = MaterialTheme.colorScheme.background,
+                                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                                    bottomBar = {
+                                        if (!useRail && !inPrivateCall && activePinnedLinkViewer == null) {
+                                            NavigationBar(
+                                                containerColor = MaterialTheme.colorScheme.surface,
+                                                tonalElevation = 1.dp
+                                            ) {
+                                                navItems.forEach { item ->
+                                                    val selected = activeTab == item.tab
+                                                    val label = stringResource(item.labelRes)
+                                                    NavigationBarItem(
+                                                        selected = selected,
+                                                        onClick = { viewModel.selectTab(item.tab) },
+                                                        icon = {
+                                                            Icon(
+                                                                imageVector = if (selected) item.activeIcon else item.inactiveIcon,
+                                                                contentDescription = label
+                                                            )
+                                                        },
+                                                        label = { Text(label, maxLines = 1) },
+                                                        colors = NavigationBarItemDefaults.colors(
+                                                            selectedIconColor = if (isAdmin) colors.gateway else colors.bridge,
+                                                            selectedTextColor = if (isAdmin) colors.gateway else colors.bridge,
+                                                            indicatorColor = if (isAdmin) colors.gatewaySoft else colors.bridgeSoft,
+                                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        ),
+                                                        modifier = Modifier.testTag(item.testTag)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                ) { innerPadding ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(innerPadding)
+                                    ) {
+                                        if (useRail && !inPrivateCall && activePinnedLinkViewer == null) {
+                                            NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                                                navItems.forEach { item ->
+                                                    val selected = activeTab == item.tab
+                                                    val label = stringResource(item.labelRes)
+                                                    NavigationRailItem(
+                                                        selected = selected,
+                                                        onClick = { viewModel.selectTab(item.tab) },
+                                                        icon = {
+                                                            Icon(
+                                                                imageVector = if (selected) item.activeIcon else item.inactiveIcon,
+                                                                contentDescription = label
+                                                            )
+                                                        },
+                                                        label = { Text(label, maxLines = 1) },
+                                                        colors = NavigationRailItemDefaults.colors(
+                                                            selectedIconColor = if (isAdmin) colors.gateway else colors.bridge,
+                                                            selectedTextColor = if (isAdmin) colors.gateway else colors.bridge,
+                                                            indicatorColor = if (isAdmin) colors.gatewaySoft else colors.bridgeSoft
+                                                        ),
+                                                        modifier = Modifier.testTag(item.testTag)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (activePrivatePeer != null) {
+                                                val privateClips = remember(recentClips, activePrivatePeer.nodeId) {
+                                                    recentClips.filter { it.peerId == activePrivatePeer.nodeId }
+                                                }
+                                                PrivateTalkScreen(
+                                                    peer = activePrivatePeer,
+                                                    myLocation = snapshot.myLocation,
+                                                    privateClips = privateClips,
+                                                    isAdmin = isAdmin,
+                                                    isRecording = isRecording,
+                                                    isVolumePttHeld = isVolumePttHeld,
+                                                    volumePttEnabled = settings.volumePttEnabled,
+                                                    talkMode = settings.talkMode,
+                                                    isInExternalCall = snapshot.isInExternalCall,
+                                                    channelBusyByName = if (snapshot.isChannelBusyByOther && !isRecording) {
+                                                        snapshot.activeSpeakerName.ifBlank { "Teammate" }
+                                                    } else "",
+                                                    recordingElapsedMs = recordingElapsedMs,
+                                                    liveAmplitude = liveAmplitude,
+                                                    isPlaying = isPlaying,
+                                                    isLiveReceiving = isLiveReceiving,
+                                                    playingClipId = playingClipId,
+                                                    playingProgress = playingProgress,
+                                                    onBack = viewModel::closePrivateTalk,
+                                                    onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
+                                                    onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
+                                                    onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
+                                                    onSelectTalkMode = viewModel::setTalkMode,
+                                                    onRingPeer = { viewModel.ringPeer(activePrivatePeer) },
+                                                    onOpenChat = { viewModel.openPrivateChat(activePrivatePeer) },
+                                                    onLocatePeer = { viewModel.locateMemberOnMap(activePrivatePeer) },
+                                                    onReplayClip = viewModel::replayClip,
+                                                    onStopPlayback = viewModel::stopPlayback,
+                                                    onSendAlarm = { viewModel.openSendAlarmDialog(activePrivatePeer) }
+                                                )
+                                            } else {
+                                                val effectiveTab = if (!isAdmin && (activeTab == AppTab.MAP || activeTab == AppTab.TEAM)) {
+                                                    AppTab.RADIO
+                                                } else {
+                                                    activeTab
+                                                }
+                                                AnimatedContent(
+                                                    targetState = effectiveTab,
+                                                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                                                    label = "tab_switch"
+                                                ) { tab ->
+                                                    when (tab) {
+                                                        AppTab.RADIO -> RadioScreen(
+                                                            settings = settings,
+                                                            snapshot = snapshot,
+                                                            isAdmin = isAdmin,
+                                                            isRecording = isRecording,
+                                                            isVolumePttHeld = isVolumePttHeld,
+                                                            recordingElapsedMs = recordingElapsedMs,
+                                                            liveAmplitude = liveAmplitude,
+                                                            isPlaying = isPlaying,
+                                                            isLiveReceiving = isLiveReceiving,
+                                                            playingClipId = playingClipId,
+                                                            playingSenderName = playingSenderName,
+                                                            playingProgress = playingProgress,
+                                                            lowVolumeWarning = lowVolumeWarning,
+                                                            lastClip = recentClips.firstOrNull { !it.isPrivate } ?: recentClips.firstOrNull(),
+                                                            lastCrash = lastCrash,
+                                                            onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
+                                                            onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
+                                                            onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
+                                                            onSelectTalkMode = viewModel::setTalkMode,
+                                                            onReplayClip = viewModel::replayClip,
+                                                            onStopPlayback = viewModel::stopPlayback,
+                                                            onBoostVolume = viewModel::boostVolume,
+                                                            onOpenMap = { if (isAdmin) viewModel.selectTab(AppTab.MAP) },
+                                                            onOpenTeam = { if (isAdmin) viewModel.selectTab(AppTab.TEAM) },
+                                                            onOpenProfile = { viewModel.selectTab(AppTab.SETUP) },
+                                                            onReadinessAction = handleReadinessAction,
+                                                            onCopyCrash = {
+                                                                lastCrash?.let {
+                                                                    viewModel.copyToClipboard("RelayTalk Crash", it, "Crash report copied")
+                                                                }
+                                                            },
+                                                            onDismissCrash = viewModel::dismissCrash,
+                                                            onSendUrgentAlarm = { viewModel.openSendAlarmDialog(null) },
+                                                            onOpenPinnedLink = viewModel::openPinnedLinkViewer,
+                                                            onEditPinnedLink = viewModel::showPinnedLinkDialog,
+                                                            onOverrideScheduleOn = viewModel::overrideScheduleOn
+                                                        )
+
+                                                        AppTab.MAP -> if (isAdmin) {
+                                                            MapScreen(
+                                                                settings = settings,
+                                                                snapshot = snapshot,
+                                                                focusedPeerId = focusedPeerId,
+                                                                onConsumeFocus = viewModel::consumeFocusedPeer,
+                                                                onOpenPrivateTalk = viewModel::openPrivateTalk,
+                                                                onOpenPrivateChat = viewModel::openPrivateChat,
+                                                                onRefresh = viewModel::refreshRadios,
+                                                                onRequestFreshFix = viewModel::requestFreshGpsFix,
+                                                                onToggleGpsMode = viewModel::setGpsMode,
+                                                                onShareMyGpsPin = { viewModel.shareMyGpsPin() },
+                                                                onClearTrail = viewModel::clearGpsTrail,
+                                                                onCopyCoords = { coords ->
+                                                                    viewModel.copyToClipboard("RelayTalk GPS", coords, "Coordinates copied")
+                                                                },
+                                                                onRequestPermissions = { permissionLauncher.launch(viewModel.requiredPermissions()) },
+                                                                onVisibilityChanged = viewModel::setMapVisible
+                                                            )
+                                                        }
+
+                                                        AppTab.TEAM -> if (isAdmin) {
+                                                            TeamScreen(
+                                                                settings = settings,
+                                                                snapshot = snapshot,
+                                                                onLocatePeer = viewModel::locateMemberOnMap,
+                                                                onOpenPrivateTalk = viewModel::openPrivateTalk,
+                                                                onOpenPrivateChat = viewModel::openPrivateChat,
+                                                                onSendAlarmToPeer = { peer -> viewModel.openSendAlarmDialog(peer) },
+                                                                onAdminToggleMutePeer = viewModel::adminToggleMutePeer,
+                                                                onEditMyProfile = { viewModel.selectTab(AppTab.SETUP) },
+                                                                onCopyInviteCode = {
+                                                                    val code = viewModel.generateInviteCode()
+                                                                    viewModel.copyToClipboard("RelayTalk Invite", code, "Invite code copied")
+                                                                }
+                                                            )
+                                                        }
+
+                                                        AppTab.CHAT -> ChatScreen(
+                                                            peers = snapshot.allPeers,
+                                                            activeThreadId = activeChatThreadId,
+                                                            allMessages = allChatMessages,
+                                                            clips = recentClips,
+                                                            logs = logs,
+                                                            lastCrash = lastCrash,
+                                                            isPlaying = isPlaying,
+                                                            playingClipId = playingClipId,
+                                                            playingProgress = playingProgress,
+                                                            onSelectThread = viewModel::selectChatThread,
+                                                            onSendText = viewModel::sendChatText,
+                                                            onSendPhoto = viewModel::sendChatPhoto,
+                                                            onClearThread = viewModel::clearChatThread,
+                                                            onOpenPrivateTalk = viewModel::openPrivateTalk,
+                                                            onReplayClip = viewModel::replayClip,
+                                                            onStopPlayback = viewModel::stopPlayback,
+                                                            onDeleteClip = viewModel::deleteClip,
+                                                            onClearAllClips = viewModel::clearAllClips,
+                                                            onCopyLogs = {
+                                                                viewModel.copyToClipboard(
+                                                                    "RelayTalk Diagnostics",
+                                                                    viewModel.exportLogs(),
+                                                                    "Logs copied to clipboard"
+                                                                )
+                                                            },
+                                                            onClearLogs = viewModel::clearLogs,
+                                                            onCopyCrash = {
+                                                                lastCrash?.let {
+                                                                    viewModel.copyToClipboard("RelayTalk Crash", it, "Crash report copied")
+                                                                }
+                                                            },
+                                                            onDismissCrash = viewModel::dismissCrash
+                                                        )
+
+                                                        AppTab.SETUP -> SetupScreen(
+                                                            settings = settings,
+                                                            snapshot = snapshot,
+                                                            isAdmin = isAdmin,
+                                                            autoStatusLabel = snapshot.autoStatusLabel,
+                                                            onSaveProfile = viewModel::saveProfile,
+                                                            onUpdateCloudProfile = viewModel::updateCloudProfile,
+                                                            onPickProfilePhoto = viewModel::updateProfilePhoto,
+                                                            onClearProfilePhoto = viewModel::clearProfilePhoto,
+                                                            onSaveChannel = viewModel::saveChannel,
+                                                            onCopyInviteCode = {
+                                                                val code = viewModel.generateInviteCode()
+                                                                viewModel.copyToClipboard("RelayTalk Invite", code, "Invite code copied")
+                                                            },
+                                                            onApplyInviteCode = viewModel::applyInviteCode,
+                                                            onToggleInternet = viewModel::setInternetEnabled,
+                                                            onToggleMesh = viewModel::setMeshEnabled,
+                                                            onToggleLan = viewModel::setLanEnabled,
+                                                            onOpenHotspotSettings = {
+                                                                runCatching {
+                                                                    val intent = Intent(Intent.ACTION_MAIN).apply {
+                                                                        setClassName("com.android.settings", "com.android.settings.TetherSettings")
+                                                                    }
+                                                                    context.startActivity(intent)
+                                                                }.onFailure {
+                                                                    runCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                                                                }
+                                                            },
+                                                            onOpenWifiSettings = {
+                                                                runCatching { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                                                            },
+                                                            onToggleShareLocation = viewModel::setShareLocation,
+                                                            onToggleVolumePtt = viewModel::setVolumePttEnabled,
+                                                            onToggleRogerBeep = viewModel::setRogerBeep,
+                                                            onToggleKeepScreenOn = viewModel::setKeepScreenOn,
+                                                            onTogglePocketRelay = viewModel::setPocketRelayMode,
+                                                            onToggleAutoPlay = viewModel::setAutoPlayIncoming,
+                                                            onSelectTalkMode = viewModel::setTalkMode,
+                                                            onSelectMeshRadioMode = viewModel::setMeshRadioMode,
+                                                            onAdminToggleMuteAll = viewModel::adminToggleMuteAll,
+                                                            onAdminReleaseFloor = viewModel::adminReleaseFloor,
+                                                            onSelectTheme = viewModel::setThemeMode,
+                                                            currentVersionName = viewModel.currentAppVersion().second,
+                                                            isCheckingUpdates = isCheckingUpdates,
+                                                            updateStatusText = updateStatusText,
+                                                            availableUpdate = availableUpdate,
+                                                            isMicTesting = isMicTesting,
+                                                            micTestLevel = micTestLevel,
+                                                            onSelectPowerMode = viewModel::setPowerMode,
+                                                            onSelectLanguage = viewModel::setLanguageCode,
+                                                            onCheckUpdates = viewModel::checkForUpdates,
+                                                            onVoiceVolumeChange = viewModel::setVoiceVolumePercent,
+                                                            onAlarmVolumeChange = viewModel::setAlarmVolumePercent,
+                                                            onMicGainChange = viewModel::setMicGain,
+                                                            onToggleNoiseSuppression = viewModel::setNoiseSuppression,
+                                                            onToggleEchoCancellation = viewModel::setEchoCancellation,
+                                                            onToggleSpeakerphone = viewModel::setSpeakerphoneMode,
+                                                            onToggleMicTest = viewModel::toggleMicTest,
+                                                            onEditPinnedLink = viewModel::showPinnedLinkDialog,
+                                                            onUpdateSchedule = viewModel::updateOperatingSchedule,
+                                                            onSignOut = { viewModel.signOutAccount(context) }
+                                                        )
+                                                    }
+                                                }
+                                            }
+
+                                            // Top Announcement / Update / Incoming Call Banners
+                                            Column(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopCenter)
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                val ann = remoteAnnouncement
+                                                AnimatedVisibility(
+                                                    visible = ann != null && !inPrivateCall && activePinnedLinkViewer == null,
+                                                    enter = slideInVertically { -it } + fadeIn(),
+                                                    exit = slideOutVertically { -it } + fadeOut()
+                                                ) {
+                                                    if (ann != null) {
+                                                        AnnouncementBanner(
+                                                            text = ann.second,
+                                                            onDismiss = viewModel::dismissAnnouncement
+                                                        )
+                                                    }
+                                                }
+                                                val upd = availableUpdate
+                                                AnimatedVisibility(
+                                                    visible = upd != null && !inPrivateCall && activePinnedLinkViewer == null && upd.downloadUrl.isNotBlank(),
+                                                    enter = slideInVertically { -it } + fadeIn(),
+                                                    exit = slideOutVertically { -it } + fadeOut()
+                                                ) {
+                                                    if (upd != null) {
+                                                        UpdateAvailableBanner(
+                                                            release = upd,
+                                                            onDownload = {
+                                                                runCatching {
+                                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(upd.downloadUrl)))
+                                                                }
+                                                            },
+                                                            onDismiss = viewModel::dismissUpdateBanner
+                                                        )
+                                                    }
+                                                }
+                                                AnimatedVisibility(
+                                                    visible = incomingCallAlert != null && !inPrivateCall && activePinnedLinkViewer == null,
+                                                    enter = slideInVertically { -it } + fadeIn(),
+                                                    exit = slideOutVertically { -it } + fadeOut()
+                                                ) {
+                                                    val alert = incomingCallAlert
+                                                    if (alert != null) {
+                                                        IncomingCallBanner(
+                                                            alert = alert,
+                                                            onAnswer = { viewModel.answerIncomingCall(alert) },
+                                                            onDismiss = viewModel::dismissIncomingCall
+                                                        )
+                                                    }
+                                                }
+                                            }
+
+                                            // NOTE: Floating microphone button intentionally removed in v2.1 per user request.
+
+                                            // Full-screen Urgent Dispatch Alarm Overlay (View Pin restricted to Admins only)
+                                            val activeAlarm = snapshot.activeAlarm
+                                            if (activeAlarm != null) {
+                                                val alarmPeer = snapshot.allPeers.firstOrNull { it.nodeId == activeAlarm.senderId }
+                                                UrgentAlarmOverlay(
+                                                    alarm = activeAlarm,
+                                                    onAcknowledge = viewModel::acknowledgeActiveAlarm,
+                                                    onSilence = viewModel::silenceActiveAlarm,
+                                                    onViewPin = if (isAdmin && alarmPeer?.hasLocation == true) {
+                                                        {
+                                                            viewModel.silenceActiveAlarm()
+                                                            viewModel.locateMemberOnMap(alarmPeer)
+                                                        }
+                                                    } else null
+                                                )
+                                            }
+
+                                            if (isAdmin && showSendAlarmDialog) {
+                                                SendAlarmDialog(
+                                                    targetPeer = alarmTargetPeer,
+                                                    onSend = { msg -> viewModel.sendUrgentAlarm(msg, alarmTargetPeer) },
+                                                    onDismiss = viewModel::dismissSendAlarmDialog
+                                                )
+                                            }
+
+                                            if (isAdmin && showPinnedLinkDialog) {
+                                                AdminPinnedLinkDialog(
+                                                    initial = snapshot.pinnedLink,
+                                                    onSave = viewModel::updatePinnedLink,
+                                                    onRemove = viewModel::removePinnedLink,
+                                                    onDismiss = viewModel::dismissPinnedLinkDialog
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val openLink = activePinnedLinkViewer
+                                if (openLink != null) {
+                                    InAppPinnedLinkViewer(
+                                        link = openLink,
+                                        onClose = viewModel::closePinnedLinkViewer
+                                    )
+                                }
                             }
                         }
                     }
-
-                    // Top Incoming Private Call Ring Banner
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = incomingCallAlert != null && !inPrivateCall,
-                        enter = slideInVertically { -it } + fadeIn(),
-                        exit = slideOutVertically { -it } + fadeOut(),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                    ) {
-                        val alert = incomingCallAlert
-                        if (alert != null) {
-                            IncomingCallBanner(
-                                alert = alert,
-                                onAnswer = { viewModel.answerIncomingCall(alert) },
-                                onDismiss = viewModel::dismissIncomingCall
-                            )
-                        }
-                    }
-
-                    // Persistent Global Floating Action Button — stays visible across every tab & screen
-                    GlobalFloatingPttOverlay(
-                        snapshot = snapshot,
-                        activeTab = activeTab,
-                        isRecording = isRecording,
-                        liveAmplitude = liveAmplitude,
-                        talkMode = settings.talkMode,
-                        inPrivateCall = inPrivateCall,
-                        onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
-                        onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
-                        onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
-                        onShareGpsPin = { viewModel.shareMyGpsPin() },
-                        onOpenMap = { viewModel.selectTab(AppTab.MAP) },
-                        onOpenRadio = { viewModel.selectTab(AppTab.RADIO) }
-                    )
                 }
             }
         }
@@ -668,7 +905,7 @@ private fun MandatoryPermissionsGate(
                     ) {
                         Text("Allow All Permissions")
                     }
-                    androidx.compose.material3.OutlinedButton(
+                    OutlinedButton(
                         onClick = onOpenAppSettings,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -676,11 +913,6 @@ private fun MandatoryPermissionsGate(
                     ) {
                         Text("Open App Settings")
                     }
-                    Text(
-                        text = "Note: Android security lets you change permissions in Settings anytime, so RelayTalk will pause here until required access is restored.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }

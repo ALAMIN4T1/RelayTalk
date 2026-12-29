@@ -62,10 +62,16 @@ class WalkieForegroundService : Service() {
         val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT)
             ?: "Always-on live voice & relay active"
         val channelName = intent?.getStringExtra(EXTRA_CHANNEL) ?: "TEAM-1"
+        val holdContinuousLocks = intent?.getBooleanExtra(EXTRA_CONTINUOUS_LOCKS, false) ?: false
         val notification = buildServiceNotification(channelName, statusText)
 
         startForegroundSafely(notification)
-        acquireLocks()
+        if (holdContinuousLocks) {
+            acquireLocks()
+        } else {
+            // Eco / Ultra Saver: let CPU sleep cleanly between packets; VoiceAudioManager acquires short locks on TX/RX/Alarm
+            releaseLocks()
+        }
         ensureEngineRunning()
 
         return START_STICKY
@@ -202,10 +208,12 @@ class WalkieForegroundService : Service() {
         private const val NOTIFICATION_ID = 4201
         private const val LIVE_ALERT_NOTIFICATION_ID = 4202
         private const val MESSAGE_NOTIFICATION_ID = 4203
+        private const val URGENT_ALARM_NOTIFICATION_ID = 4204
         private const val ACTION_STOP = "com.example.action.STOP_RELAY_SERVICE"
         private const val ACTION_STOP_AUDIO = "com.example.action.STOP_LIVE_AUDIO"
         private const val EXTRA_CHANNEL = "extra_channel"
         private const val EXTRA_STATUS_TEXT = "extra_status"
+        private const val EXTRA_CONTINUOUS_LOCKS = "extra_continuous_locks"
 
         fun ensureNotificationChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -252,11 +260,12 @@ class WalkieForegroundService : Service() {
             )
         }
 
-        fun start(context: Context, channel: String, statusText: String) {
+        fun start(context: Context, channel: String, statusText: String, holdContinuousLocks: Boolean = false) {
             try {
                 val intent = Intent(context, WalkieForegroundService::class.java).apply {
                     putExtra(EXTRA_CHANNEL, channel)
                     putExtra(EXTRA_STATUS_TEXT, statusText)
+                    putExtra(EXTRA_CONTINUOUS_LOCKS, holdContinuousLocks)
                 }
                 ContextCompat.startForegroundService(context, intent)
             } catch (_: Exception) {
@@ -325,6 +334,34 @@ class WalkieForegroundService : Service() {
                     .setContentIntent(buildOpenAppPendingIntent(context, 11))
                     .build()
                 manager.notify(MESSAGE_NOTIFICATION_ID, notification)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun showUrgentAlarmNotification(context: Context, senderName: String, message: String) {
+            try {
+                ensureNotificationChannels(context)
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                val notification = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle("URGENT ALARM · $senderName")
+                    .setContentText(message.ifBlank { "Immediate attention required — tap to acknowledge" })
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setContentIntent(buildOpenAppPendingIntent(context, 12))
+                    .build()
+                manager.notify(URGENT_ALARM_NOTIFICATION_ID, notification)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun clearUrgentAlarmNotification(context: Context) {
+            try {
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                manager.cancel(URGENT_ALARM_NOTIFICATION_ID)
             } catch (_: Exception) {
             }
         }

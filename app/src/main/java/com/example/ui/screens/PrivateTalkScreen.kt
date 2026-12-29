@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -93,6 +94,7 @@ fun PrivateTalkScreen(
     peer: PeerInfo,
     myLocation: LocationFix?,
     privateClips: List<VoiceClipEntity>,
+    isAdmin: Boolean = false,
     isRecording: Boolean,
     isVolumePttHeld: Boolean,
     volumePttEnabled: Boolean,
@@ -115,6 +117,7 @@ fun PrivateTalkScreen(
     onLocatePeer: () -> Unit,
     onReplayClip: (VoiceClipEntity) -> Unit,
     onStopPlayback: () -> Unit,
+    onSendAlarm: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -167,7 +170,7 @@ fun PrivateTalkScreen(
     val buttonContentTint = if (isInExternalCall) MaterialTheme.colorScheme.onSurfaceVariant else Color.White
     val progress = (recordingElapsedMs.toFloat() / VoiceAudioManager.MAX_DURATION_MS.toFloat()).coerceIn(0f, 1f)
 
-    val distText = if (myLocation != null && peer.hasLocation) {
+    val distText = if (isAdmin && myLocation != null && peer.hasLocation) {
         GeoUtils.formatDistance(
             GeoUtils.distanceMeters(myLocation.latitude, myLocation.longitude, peer.latitude!!, peer.longitude!!)
         ) + " away"
@@ -212,7 +215,34 @@ fun PrivateTalkScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                if (peer.isGpsOffWhileOnline) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFFFFF4E5))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "GPS OFF",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFB26A00)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
                 ConnectionBadgePill(peer.connectionBadge)
+                if (isAdmin) {
+                    IconButton(
+                        onClick = onSendAlarm,
+                        modifier = Modifier.testTag("private_alarm_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Campaign,
+                            contentDescription = "Send Urgent Alarm",
+                            tint = Color(0xFFD93025)
+                        )
+                    }
+                }
             }
 
             // Target Teammate Identity Card
@@ -304,7 +334,7 @@ fun PrivateTalkScreen(
                     Spacer(Modifier.width(4.dp))
                     Text("Chat", maxLines = 1)
                 }
-                if (peer.hasLocation) {
+                if (isAdmin && peer.hasLocation) {
                     FilledTonalButton(
                         onClick = onLocatePeer,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),

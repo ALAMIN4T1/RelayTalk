@@ -7,7 +7,7 @@
     android:orientation="vertical"
     android:padding="14dp">
 
-    <!-- Top row: channel + status pill + quick PTT button -->
+    <!-- Top row: channel + status + quick PTT button -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -27,51 +27,51 @@
                 android:id="@+id/widget_channel_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="RELAYTALK · TEAM-1"
-                android:textColor="#1A73E8"
+                android:maxLines="1"
+                android:text="RELAYTALK · TEAM-1 · ECO"
+                android:textColor="@color/widget_accent"
                 android:textSize="11sp"
-                android:textStyle="bold"
-                android:maxLines="1" />
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/widget_status_title"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
+                android:maxLines="1"
                 android:text="Ready · Equal Mesh"
-                android:textColor="#202124"
+                android:textColor="@color/widget_text_primary"
                 android:textSize="16sp"
-                android:textStyle="bold"
-                android:maxLines="1" />
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/widget_gps_line"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="3dp"
+                android:maxLines="1"
                 android:text="0 online · GPS standby"
-                android:textColor="#5F6368"
-                android:textSize="11sp"
-                android:maxLines="1" />
+                android:textColor="@color/widget_text_secondary"
+                android:textSize="11sp" />
         </LinearLayout>
 
         <FrameLayout
             android:id="@+id/widget_ptt_button"
-            android:layout_width="58dp"
-            android:layout_height="58dp"
+            android:layout_width="56dp"
+            android:layout_height="56dp"
             android:background="@drawable/widget_ptt_circle_blue">
 
             <ImageView
                 android:id="@+id/widget_ptt_icon"
-                android:layout_width="28dp"
-                android:layout_height="28dp"
+                android:layout_width="26dp"
+                android:layout_height="26dp"
                 android:layout_gravity="center"
                 android:contentDescription="@string/cd_widget_ptt"
                 android:src="@drawable/ic_widget_mic" />
         </FrameLayout>
     </LinearLayout>
 
-    <!-- Bottom row: quick navigation & GPS refresh -->
+    <!-- Bottom row: Map, Team, Chat, Urgent Alarm & GPS refresh -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="40dp"
@@ -90,8 +90,8 @@
             android:orientation="horizontal">
 
             <ImageView
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="15dp"
+                android:layout_height="15dp"
                 android:contentDescription="@string/nav_map"
                 android:src="@drawable/ic_widget_map" />
 
@@ -99,8 +99,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
-                android:text="Map"
-                android:textColor="#202124"
+                android:text="@string/nav_map"
+                android:textColor="@color/widget_text_primary"
                 android:textSize="11sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -116,8 +116,8 @@
             android:orientation="horizontal">
 
             <ImageView
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="15dp"
+                android:layout_height="15dp"
                 android:contentDescription="@string/nav_team"
                 android:src="@drawable/ic_widget_team" />
 
@@ -125,8 +125,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
-                android:text="Team"
-                android:textColor="#202124"
+                android:text="@string/nav_team"
+                android:textColor="@color/widget_text_primary"
                 android:textSize="11sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -142,8 +142,8 @@
             android:orientation="horizontal">
 
             <ImageView
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="15dp"
+                android:layout_height="15dp"
                 android:contentDescription="@string/nav_chat"
                 android:src="@drawable/ic_widget_chat" />
 
@@ -151,10 +151,26 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
-                android:text="Chat"
-                android:textColor="#202124"
+                android:text="@string/nav_chat"
+                android:textColor="@color/widget_text_primary"
                 android:textSize="11sp"
                 android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/widget_btn_alarm"
+            android:layout_width="40dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/widget_btn_action"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:contentDescription="@string/alarm_send_title"
+                android:src="@drawable/ic_widget_alarm" />
         </LinearLayout>
 
         <LinearLayout

@@ -1,0 +1,55 @@
+{
+  "project_info": {
+    "project_number": "441515971225",
+    "project_id": "gen-lang-client-0733706293",
+    "storage_bucket": "gen-lang-client-0733706293.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:441515971225:android:34f9d516c36c70c5a01e08",
+        "android_client_info": {
+          "package_name": "com.aistudio.relaytalk.kqvznm"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "441515971225-3jpro65tve3haeajfs2j2kcbdeclm694.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.relaytalk.kqvznm",
+            "certificate_hash": "3ba1f2cff32553a7720de98d8365fe4526c5a8ed"
+          }
+        },
+        {
+          "client_id": "441515971225-a2abb8nfpqtcu0c7j85ed0boum00tnn2.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.relaytalk.kqvznm",
+            "certificate_hash": "2bebd2ad2f64842a4a716c6296b019ebfd513ace"
+          }
+        },
+        {
+          "client_id": "441515971225-dmrsphghnn0r3mg9pm8husl96h1dd4f0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBbXFrdAtEQM4KQO4BGkB8CIey_mg5Cl3A"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "441515971225-dmrsphghnn0r3mg9pm8husl96h1dd4f0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

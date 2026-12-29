@@ -25,6 +25,7 @@ import com.example.core.GeoUtils
 import com.example.core.GpsMode
 import com.example.core.LocationFix
 import com.example.core.LogCategory
+import com.example.core.PowerMode
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -65,7 +66,9 @@ class TeamLocationTracker(
     private val _headingDeg = MutableStateFlow(0f)
     val headingDeg: StateFlow<Float> = _headingDeg.asStateFlow()
 
-    private var gpsMode: GpsMode = GpsMode.HIGH_ACCURACY
+    private var gpsMode: GpsMode = GpsMode.BALANCED
+    private var powerMode: PowerMode = PowerMode.BALANCED_ECO
+    private var mapScreenVisible: Boolean = false
     private var fusedClient: FusedLocationProviderClient? = null
     private var locationManager: LocationManager? = null
     private var sensorManager: SensorManager? = null
@@ -177,6 +180,44 @@ class TeamLocationTracker(
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
 
+    fun isGpsHardwareEnabled(): Boolean {
+        return try {
+            val lm = locationManager ?: (context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager)
+                .also { locationManager = it } ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lm.isLocationEnabled
+            } else {
+                @Suppress("DEPRECATION")
+                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                    lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setPowerMode(mode: PowerMode) {
+        if (powerMode == mode) return
+        powerMode = mode
+        if (active) {
+            stopLocationUpdatesOnly()
+            startLocationUpdates()
+            logger.log(LogCategory.SYSTEM, "GPS interval adjusted for ${mode.label}.")
+        }
+    }
+
+    fun setMapScreenVisible(visible: Boolean) {
+        if (mapScreenVisible == visible) return
+        mapScreenVisible = visible
+        if (visible && active) {
+            startCompass()
+            startGnssStatusUpdates()
+        } else if (!visible && powerMode != PowerMode.PERFORMANCE) {
+            stopCompass()
+            stopGnssStatusUpdates()
+        }
+    }
+
     fun setMode(mode: GpsMode) {
         if (gpsMode == mode) return
         gpsMode = mode
@@ -200,15 +241,25 @@ class TeamLocationTracker(
         if (!hasLocationPermission()) return
         active = true
         startLocationUpdates()
-        startGnssStatusUpdates()
-        startCompass()
+        if (mapScreenVisible || powerMode == PowerMode.PERFORMANCE) {
+            startGnssStatusUpdates()
+            startCompass()
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun startLocationUpdates() {
-        val (priority, intervalMs, minIntervalMs, minDistM) = when (gpsMode) {
-            GpsMode.HIGH_ACCURACY -> Tuple4(Priority.PRIORITY_HIGH_ACCURACY, 3_000L, 1_500L, 1f)
-            GpsMode.BALANCED -> Tuple4(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 10_000L, 5_000L, 3f)
+        val effectiveInterval = maxOf(
+            if (gpsMode == GpsMode.HIGH_ACCURACY) 3_000L else 10_000L,
+            powerMode.gpsIntervalMs
+        )
+        val (priority, intervalMs, minIntervalMs, minDistM) = when {
+            powerMode == PowerMode.ULTRA_SAVER ->
+                Tuple4(Priority.PRIORITY_BALANCED_POWER_ACCURACY, effectiveInterval, 12_000L, 10f)
+            gpsMode == GpsMode.HIGH_ACCURACY ->
+                Tuple4(Priority.PRIORITY_HIGH_ACCURACY, effectiveInterval, (effectiveInterval / 2).coerceAtLeast(1_500L), if (powerMode == PowerMode.PERFORMANCE) 1f else 4f)
+            else ->
+                Tuple4(Priority.PRIORITY_BALANCED_POWER_ACCURACY, effectiveInterval, (effectiveInterval / 2).coerceAtLeast(5_000L), 5f)
         }
 
         // Seed last-known location immediately from GPS/Network/Fused
@@ -349,6 +400,20 @@ class TeamLocationTracker(
         }
     }
 
+    private fun stopGnssStatusUpdates() {
+        gnssCallback?.let { cb ->
+            runCatching { locationManager?.unregisterGnssStatusCallback(cb) }
+        }
+        gnssCallback = null
+    }
+
+    private fun stopCompass() {
+        if (compassActive) {
+            runCatching { sensorManager?.unregisterListener(sensorListener) }
+            compassActive = false
+        }
+    }
+
     private fun stopLocationUpdatesOnly() {
         runCatching { fusedClient?.removeLocationUpdates(fusedCallback) }
         runCatching { locationManager?.removeUpdates(legacyListener) }
@@ -359,14 +424,8 @@ class TeamLocationTracker(
         activeCancelToken?.cancel()
         activeCancelToken = null
         stopLocationUpdatesOnly()
-        gnssCallback?.let { cb ->
-            runCatching { locationManager?.unregisterGnssStatusCallback(cb) }
-        }
-        gnssCallback = null
-        if (compassActive) {
-            runCatching { sensorManager?.unregisterListener(sensorListener) }
-            compassActive = false
-        }
+        stopGnssStatusUpdates()
+        stopCompass()
     }
 
     private fun publishLocation(loc: Location, providerTag: String): LocationFix {

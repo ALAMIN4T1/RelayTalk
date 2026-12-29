@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RelayTalk</string>
+    <string name="nav_radio">রেডিও</string>
+    <string name="nav_map">ম্যাপ</string>
+    <string name="nav_team">টিম</string>
+    <string name="nav_chat">চ্যাট</string>
+    <string name="nav_setup">সেটআপ</string>
+    <string name="nav_account">অ্যাকাউন্ট</string>
+    <string name="nav_console">কনসোল</string>
+    <string name="notification_channel_name">RelayTalk সক্রিয় রেডিও</string>
+    <string name="notification_channel_desc">কাছের মেশ ও ইন্টারনেট ব্রিজ সবসময় চালু রাখে।</string>
+    <string name="notification_title">RelayTalk চালু আছে</string>
+    <string name="notification_stop">বন্ধ করুন</string>
+    <string name="ptt_hold_to_talk">চেপে ধরে কথা বলুন</string>
+    <string name="ptt_tap_to_talk">কথা বলতে ট্যাপ করুন</string>
+    <string name="ptt_live_talking">লাইভ — কথা চলছে</string>
+    <string name="cd_ptt_button">পুশ টু টক বোতাম। রেকর্ড করতে চেপে ধরুন এবং পাঠাতে ছেড়ে দিন।</string>
+    <string name="cd_replay_clip">ভয়েস ক্লিপ আবার শুনুন</string>
+    <string name="cd_stop_playback">প্লেব্যাক থামান</string>
+    <string name="cd_delete_clip">ভয়েস ক্লিপ মুছুন</string>
+    <string name="cd_copy_logs">লগ কপি করুন</string>
+    <string name="cd_copy_invite">টিম ইনভাইট কোড কপি করুন</string>
+    <string name="cd_toggle_passphrase">পাসওয়ার্ড দেখুন বা লুকান</string>
+    <string name="cd_pick_photo">প্রোফাইল ছবি বাছুন</string>
+    <string name="cd_call_member">টিম সদস্যকে কল করুন</string>
+    <string name="cd_private_talk">প্রাইভেট সরাসরি কথা</string>
+    <string name="cd_private_chat">প্রাইভেট চ্যাট ও ছবি</string>
+    <string name="cd_send_photo">ছবি পাঠান</string>
+    <string name="cd_locate_member">ম্যাপে অবস্থান দেখুন</string>
+    <string name="cd_recenter_map">ম্যাপ টিমের উপর কেন্দ্রীভূত করুন</string>
+    <string name="status_internet_on">ইন্টারনেট চালু</string>
+    <string name="status_internet_connecting">যুক্ত হচ্ছে…</string>
+    <string name="status_internet_off">ইন্টারনেট বন্ধ</string>
+    <string name="widget_radio_label">RelayTalk লাইভ রেডিও</string>
+    <string name="widget_radio_desc">লাইভ চ্যানেল স্ট্যাটাস, জিপিএস, জরুরি অ্যালার্ম ও দ্রুত টক বোতাম।</string>
+    <string name="widget_ptt_label">RelayTalk কুইক টক</string>
+    <string name="widget_ptt_desc">হোম স্ক্রিনের জন্য ছোট এক-ট্যাপ পুশ-টু-টক বোতাম।</string>
+    <string name="cd_widget_ptt">লাইভ পুশ টু টক চালু বা বন্ধ করুন</string>
+    <string name="cd_widget_gps_refresh">জিপিএস রিফ্রেশ করে টিমে পাঠান</string>
+
+    <!-- RelayTalk 2.0: Urgent Dispatch Alarm -->
+    <string name="alarm_button">অ্যালার্ম</string>
+    <string name="alarm_send_title">জরুরি অ্যালার্ম পাঠান</string>
+    <string name="alarm_send_hint">সাইলেন্ট বা ভাইব্রেট মোডেও টিমের সব ফোনে জোরে অ্যালার্ম বাজবে।</string>
+    <string name="alarm_message_placeholder">যেমন: গেট ২-এ নতুন অর্ডার প্রস্তুত</string>
+    <string name="alarm_send_action">অ্যালার্ম বাজান</string>
+    <string name="alarm_cancel">বাতিল</string>
+    <string name="alarm_incoming_badge">জরুরি ডিসপ্যাচ অ্যালার্ম</string>
+    <string name="alarm_acknowledge">গ্রহণ করেছি</string>
+    <string name="alarm_silence">নীরব করুন</string>
+    <string name="alarm_view_pin">ম্যাপে দেখুন</string>
+    <string name="alarm_ack_count">%1$d জন নিশ্চিত করেছেন</string>
+
+    <!-- RelayTalk 2.0: GPS OFF Detection -->
+    <string name="gps_off_badge">GPS বন্ধ</string>
+    <string name="gps_off_last_known">GPS বন্ধ · শেষ অবস্থান %1$s</string>
+    <string name="gps_off_no_fix">GPS বন্ধ · অবস্থান নেই</string>
+    <string name="gps_live_badge">GPS চালু</string>
+
+    <!-- RelayTalk 2.0: Sound & Mic Studio -->
+    <string name="studio_title">সাউন্ড ও মাইক স্টুডিও</string>
+    <string name="studio_subtitle">স্পিকারের আওয়াজ, মাইক বুস্ট ও নয়েজ কমানো নিয়ন্ত্রণ করুন।</string>
+    <string name="studio_voice_volume">ভয়েস ভলিউম</string>
+    <string name="studio_alarm_volume">জরুরি অ্যালার্ম ভলিউম</string>
+    <string name="studio_mic_gain">মাইক বুস্ট</string>
+    <string name="studio_noise_suppression">নয়েজ সাপ্রেশন</string>
+    <string name="studio_echo_cancel">ইকো ক্যান্সেলেশন</string>
+    <string name="studio_speaker_mode">লাউডস্পিকার বাধ্যতামূলক</string>
+    <string name="studio_test_mic">মাইক টেস্ট</string>
+    <string name="studio_stop_test">টেস্ট থামান</string>
+    <string name="studio_dnd_guide">DND মোডেও অ্যালার্ম অনুমতি দিন</string>
+
+    <!-- RelayTalk 2.0: Battery & Keep-Alive -->
+    <string name="battery_title">ব্যাটারি ও ব্যাকগ্রাউন্ড সুরক্ষা</string>
+    <string name="battery_subtitle">পাওয়ার মোড বাছুন এবং অ্যান্ড্রয়েডকে অ্যাপ বন্ধ করা থেকে বিরত রাখুন।</string>
+    <string name="power_performance">পারফরম্যান্স</string>
+    <string name="power_balanced">ব্যালেন্সড ইকো</string>
+    <string name="power_ultra">আল্ট্রা সেভার</string>
+    <string name="battery_unrestricted">ব্যাটারি: সীমাহীন</string>
+    <string name="battery_optimized">ব্যাটারি: সীমাবদ্ধ (ঠিক করতে ট্যাপ করুন)</string>
+    <string name="battery_open_settings">ব্যাটারি সেটিংস খুলুন</string>
+    <string name="oem_tips_title">অটো-স্টার্ট টিপস (Samsung / Xiaomi / Oppo / Vivo)</string>
+    <string name="oem_tips_body">অটো-স্টার্ট চালু করুন, রিসেন্ট অ্যাপে লক করুন এবং ব্যাটারি Unrestricted দিন। ইউজার নিজে Force Stop করলে অ্যান্ড্রয়েডে ম্যানুয়ালি খুলতে হয়।</string>
+
+    <!-- RelayTalk 2.0: Updates, Control & Language -->
+    <string name="updates_title">ভাষা ও অ্যাপ আপডেট</string>
+    <string name="language_label">ভাষা</string>
+    <string name="update_url_label">Update JSON বা GitHub Releases লিঙ্ক</string>
+    <string name="update_url_hint">রিমোট আপডেটের জন্য update.json বা GitHub API লিঙ্ক দিন</string>
+    <string name="update_check_btn">আপডেট দেখুন</string>
+    <string name="update_checking">খোঁজা হচ্ছে…</string>
+    <string name="update_current_version">বর্তমান ভার্সন: %1$s</string>
+    <string name="update_available_title">নতুন আপডেট আছে: v%1$s</string>
+    <string name="update_download_btn">আপডেট ডাউনলোড</string>
+    <string name="update_up_to_date">আপনি সর্বশেষ ভার্সনে আছেন।</string>
+    <string name="dismiss">বন্ধ করুন</string>
+
+    <!-- RelayTalk 2.0: Setup & Radio headers -->
+    <string name="setup_profile_title">আপনার প্রোফাইল</string>
+    <string name="setup_channel_title">টিম চ্যানেল ও নিরাপত্তা</string>
+    <string name="setup_radios_title">রেডিও ও অফলাইন রেঞ্জ</string>
+    <string name="setup_admin_title">গ্রুপ অ্যাডমিন নিয়ন্ত্রণ</string>
+    <string name="recent_voice_title">সাম্প্রতিক ভয়েস</string>
+    <string name="range_physics_note">ফোনের Wi-Fi/BT প্রতি ধাপে ~১৫–৬০ মিটার কাজ করে; বেশি দূরত্বের জন্য ফোন চেইন বা হটস্পট/রাউটার ব্যবহার করুন।</string>
+</resources>

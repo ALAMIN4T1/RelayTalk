@@ -39,10 +39,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleWidgetIntent(intent: Intent?) {
-        val tabName = intent?.getStringExtra(RelayWidgetContract.EXTRA_OPEN_TAB) ?: return
-        val tab = runCatching { AppTab.valueOf(tabName) }.getOrNull() ?: return
-        viewModel.selectTab(tab)
-        intent.removeExtra(RelayWidgetContract.EXTRA_OPEN_TAB)
+        val tabName = intent?.getStringExtra(RelayWidgetContract.EXTRA_OPEN_TAB)
+        if (tabName != null) {
+            runCatching { AppTab.valueOf(tabName) }.getOrNull()?.let { viewModel.selectTab(it) }
+            intent.removeExtra(RelayWidgetContract.EXTRA_OPEN_TAB)
+        }
+        if (intent?.getBooleanExtra(RelayWidgetContract.EXTRA_TRIGGER_ALARM, false) == true) {
+            viewModel.openSendAlarmDialog()
+            intent.removeExtra(RelayWidgetContract.EXTRA_TRIGGER_ALARM)
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -87,8 +87,13 @@ import com.example.data.VoiceClipEntity
 import com.example.network.LocalLanMeshTransport
 import com.example.ui.components.CrashAlertBanner
 import com.example.ui.components.LiveBridgeRibbon
+import androidx.compose.material.icons.rounded.Campaign
+import com.example.core.PowerMode
+import com.example.core.PinnedLink
 import com.example.ui.components.MiniWaveform
+import com.example.ui.components.PinnedLinkBanner
 import com.example.ui.components.ReadinessIssueCard
+import com.example.ui.components.ScheduleStatusBanner
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TransportTag
 import com.example.ui.components.UserAvatar
@@ -101,6 +106,7 @@ import com.example.ui.theme.RadioTheme
 fun RadioScreen(
     settings: AppSettings,
     snapshot: RadioSnapshot,
+    isAdmin: Boolean = false,
     isRecording: Boolean,
     isVolumePttHeld: Boolean,
     recordingElapsedMs: Long,
@@ -126,6 +132,10 @@ fun RadioScreen(
     onReadinessAction: (ReadinessIssue) -> Unit,
     onCopyCrash: () -> Unit,
     onDismissCrash: () -> Unit,
+    onSendUrgentAlarm: () -> Unit = {},
+    onOpenPinnedLink: (PinnedLink) -> Unit = {},
+    onEditPinnedLink: () -> Unit = {},
+    onOverrideScheduleOn: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = RadioTheme.colors
@@ -169,6 +179,11 @@ fun RadioScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val modeTag = when (snapshot.powerMode) {
+                            PowerMode.PERFORMANCE -> "MAX"
+                            PowerMode.BALANCED_ECO -> "ECO"
+                            PowerMode.ULTRA_SAVER -> "SAVE"
+                        }
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
@@ -176,44 +191,73 @@ fun RadioScreen(
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = "EQUAL MESH · 7 HOPS",
+                                text = "v2.1 · $modeTag",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.mesh
                             )
                         }
-                        if (snapshot.isGroupAdmin) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.gatewaySoft)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = "ADMIN",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.gateway
-                                )
-                            }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isAdmin) colors.gatewaySoft else colors.bridgeSoft)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (isAdmin) "ADMIN" else "CREW",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isAdmin) colors.gateway else colors.bridge
+                            )
                         }
                     }
                 }
 
-                // Online count + profile chip
+                // Alarm shortcut (Admin only) + Online count + profile chip
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (isAdmin) {
+                        Surface(
+                            color = Color(0xFFD93025).copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(100.dp),
+                            border = BorderStroke(1.dp, Color(0xFFD93025).copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(100.dp))
+                                .clickable(onClick = onSendUrgentAlarm)
+                                .testTag("radio_send_alarm_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Campaign,
+                                    contentDescription = stringResource(R.string.alarm_send_title),
+                                    tint = Color(0xFFD93025),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.alarm_button),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color(0xFFD93025),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
                         shape = RoundedCornerShape(100.dp),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
                             .clip(RoundedCornerShape(100.dp))
-                            .clickable(onClick = onOpenTeam)
+                            .then(if (isAdmin) Modifier.clickable(onClick = onOpenTeam) else Modifier)
                             .testTag("online_count_pill")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -250,6 +294,21 @@ fun RadioScreen(
                     }
                 }
             }
+
+            // Schedule Off-Duty Banner & Admin Pinned Shared Link
+            ScheduleStatusBanner(
+                scheduleActive = snapshot.scheduleActive,
+                reasonLabel = snapshot.scheduleReasonLabel,
+                isAdmin = isAdmin,
+                onOverrideToggle = onOverrideScheduleOn
+            )
+
+            PinnedLinkBanner(
+                link = snapshot.pinnedLink,
+                isAdmin = isAdmin,
+                onOpenInApp = onOpenPinnedLink,
+                onEditLink = if (isAdmin) onEditPinnedLink else null
+            )
 
             // Dual Transport Status Row
             Row(
@@ -389,7 +448,7 @@ fun RadioScreen(
             LiveBridgeRibbon(
                 snapshot = snapshot,
                 unitName = settings.displayName,
-                onClick = onOpenMap
+                onClick = { if (isAdmin) onOpenMap() }
             )
 
             // Actionable Readiness Banner

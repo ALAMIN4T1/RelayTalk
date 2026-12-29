@@ -481,8 +481,9 @@ class NearbyMeshTransport(
     }
 
     private fun encodeEndpointName(nodeId: String, displayName: String): String {
+        val safeId = nodeId.replace("|", "").trim().take(28)
         val safeName = displayName.replace("|", " ").trim().take(24).ifBlank { "Phone" }
-        return "${nodeId.take(8)}|$safeName"
+        return "$safeId|$safeName"
     }
 
     private fun decodeEndpointName(raw: String): Pair<String, String> {
@@ -490,7 +491,7 @@ class NearbyMeshTransport(
         return if (parts.size == 2) {
             parts[0].trim() to parts[1].trim().ifBlank { "Nearby Phone" }
         } else {
-            raw.take(8) to raw.ifBlank { "Nearby Phone" }
+            raw.take(28) to raw.ifBlank { "Nearby Phone" }
         }
     }
 }
