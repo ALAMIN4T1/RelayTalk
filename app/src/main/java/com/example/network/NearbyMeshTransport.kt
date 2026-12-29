@@ -3,6 +3,7 @@ package com.example.network
 import android.content.Context
 import com.example.core.EventLogger
 import com.example.core.LogCategory
+import com.example.core.MeshRadioMode
 import com.example.core.MeshState
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
@@ -56,6 +57,7 @@ class NearbyMeshTransport(
     private var activeServiceId: String = ""
     private var localNodeId: String = ""
     private var localDisplayName: String = ""
+    private var activeRadioMode: MeshRadioMode = MeshRadioMode.CLUSTER
     @Volatile
     private var running = false
     private var retryJob: Job? = null
@@ -79,14 +81,24 @@ class NearbyMeshTransport(
         }
     }
 
-    fun start(serviceId: String, nodeId: String, displayName: String) {
-        val sameConfig = running && activeServiceId == serviceId && localNodeId == nodeId && localDisplayName == displayName
+    fun start(
+        serviceId: String,
+        nodeId: String,
+        displayName: String,
+        radioMode: MeshRadioMode = MeshRadioMode.CLUSTER
+    ) {
+        val sameConfig = running &&
+            activeServiceId == serviceId &&
+            localNodeId == nodeId &&
+            localDisplayName == displayName &&
+            activeRadioMode == radioMode
         if (sameConfig) return
 
         stopInternal()
         activeServiceId = serviceId
         localNodeId = nodeId
         localDisplayName = displayName
+        activeRadioMode = radioMode
         running = true
 
         if (!isPlayServicesAvailable()) {
@@ -153,13 +165,18 @@ class NearbyMeshTransport(
             onStateChanged(MeshState.SCANNING, "Scanning Bluetooth & Wi-Fi Direct...")
         }
 
+        val strategy = when (activeRadioMode) {
+            MeshRadioMode.CLUSTER -> Strategy.P2P_CLUSTER
+            MeshRadioMode.STAR -> Strategy.P2P_STAR
+        }
+
         try {
             val advOptions = AdvertisingOptions.Builder()
-                .setStrategy(Strategy.P2P_CLUSTER)
+                .setStrategy(strategy)
                 .build()
             client.startAdvertising(advertisedName, serviceId, lifecycleCallback, advOptions)
                 .addOnSuccessListener {
-                    logger.log(LogCategory.MESH, "Nearby advertising active.")
+                    logger.log(LogCategory.MESH, "Nearby advertising active (${activeRadioMode.label}).")
                     updateMeshState()
                 }
                 .addOnFailureListener { e ->
@@ -171,11 +188,11 @@ class NearbyMeshTransport(
                 }
 
             val discOptions = DiscoveryOptions.Builder()
-                .setStrategy(Strategy.P2P_CLUSTER)
+                .setStrategy(strategy)
                 .build()
             client.startDiscovery(serviceId, discoveryCallback, discOptions)
                 .addOnSuccessListener {
-                    logger.log(LogCategory.MESH, "Nearby discovery active.")
+                    logger.log(LogCategory.MESH, "Nearby discovery active (${activeRadioMode.label}).")
                     updateMeshState()
                 }
                 .addOnFailureListener { e ->

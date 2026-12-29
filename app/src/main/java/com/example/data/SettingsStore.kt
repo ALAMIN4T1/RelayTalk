@@ -8,6 +8,9 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.core.GpsMode
+import com.example.core.MeshRadioMode
+import com.example.core.TalkMode
 import com.example.core.VoiceCrypto
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -27,12 +30,18 @@ data class AppSettings(
     val passphrase: String = "relay2026",
     val internetEnabled: Boolean = true,
     val meshEnabled: Boolean = true,
+    val lanEnabled: Boolean = true,
     val shareLocation: Boolean = true,
     val volumePttEnabled: Boolean = true,
     val rogerBeep: Boolean = true,
     val keepScreenOn: Boolean = true,
     val pocketRelayMode: Boolean = true,
     val autoPlayIncoming: Boolean = true,
+    val talkMode: TalkMode = TalkMode.HOLD,
+    val meshRadioMode: MeshRadioMode = MeshRadioMode.CLUSTER,
+    val isGroupAdmin: Boolean = false,
+    val adminPin: String = "1234",
+    val gpsMode: GpsMode = GpsMode.HIGH_ACCURACY,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 )
 
@@ -49,12 +58,18 @@ class SettingsStore(private val context: Context) {
         val PASSPHRASE = stringPreferencesKey("passphrase")
         val INTERNET_ENABLED = booleanPreferencesKey("internet_enabled")
         val MESH_ENABLED = booleanPreferencesKey("mesh_enabled")
+        val LAN_ENABLED = booleanPreferencesKey("lan_enabled")
         val SHARE_LOCATION = booleanPreferencesKey("share_location")
         val VOLUME_PTT = booleanPreferencesKey("volume_ptt_enabled")
         val ROGER_BEEP = booleanPreferencesKey("roger_beep")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val POCKET_RELAY = booleanPreferencesKey("pocket_relay_mode")
         val AUTO_PLAY_INCOMING = booleanPreferencesKey("auto_play_incoming_voice")
+        val TALK_MODE = stringPreferencesKey("talk_mode")
+        val MESH_RADIO_MODE = stringPreferencesKey("mesh_radio_mode")
+        val IS_GROUP_ADMIN = booleanPreferencesKey("is_group_admin")
+        val ADMIN_PIN = stringPreferencesKey("admin_pin")
+        val GPS_MODE = stringPreferencesKey("gps_mode")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -72,12 +87,24 @@ class SettingsStore(private val context: Context) {
             passphrase = prefs[Keys.PASSPHRASE] ?: "relay2026",
             internetEnabled = prefs[Keys.INTERNET_ENABLED] ?: true,
             meshEnabled = prefs[Keys.MESH_ENABLED] ?: true,
+            lanEnabled = prefs[Keys.LAN_ENABLED] ?: true,
             shareLocation = prefs[Keys.SHARE_LOCATION] ?: true,
             volumePttEnabled = prefs[Keys.VOLUME_PTT] ?: true,
             rogerBeep = prefs[Keys.ROGER_BEEP] ?: true,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             pocketRelayMode = prefs[Keys.POCKET_RELAY] ?: true,
             autoPlayIncoming = prefs[Keys.AUTO_PLAY_INCOMING] ?: true,
+            talkMode = runCatching {
+                TalkMode.valueOf(prefs[Keys.TALK_MODE] ?: TalkMode.HOLD.name)
+            }.getOrDefault(TalkMode.HOLD),
+            meshRadioMode = runCatching {
+                MeshRadioMode.valueOf(prefs[Keys.MESH_RADIO_MODE] ?: MeshRadioMode.CLUSTER.name)
+            }.getOrDefault(MeshRadioMode.CLUSTER),
+            isGroupAdmin = prefs[Keys.IS_GROUP_ADMIN] ?: false,
+            adminPin = prefs[Keys.ADMIN_PIN] ?: "1234",
+            gpsMode = runCatching {
+                GpsMode.valueOf(prefs[Keys.GPS_MODE] ?: GpsMode.HIGH_ACCURACY.name)
+            }.getOrDefault(GpsMode.HIGH_ACCURACY),
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.SYSTEM.name)
             }.getOrDefault(ThemeMode.SYSTEM)
@@ -134,6 +161,10 @@ class SettingsStore(private val context: Context) {
         context.relayDataStore.edit { it[Keys.MESH_ENABLED] = enabled }
     }
 
+    suspend fun setLanEnabled(enabled: Boolean) {
+        context.relayDataStore.edit { it[Keys.LAN_ENABLED] = enabled }
+    }
+
     suspend fun setShareLocation(enabled: Boolean) {
         context.relayDataStore.edit { it[Keys.SHARE_LOCATION] = enabled }
     }
@@ -156,6 +187,28 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setAutoPlayIncoming(enabled: Boolean) {
         context.relayDataStore.edit { it[Keys.AUTO_PLAY_INCOMING] = enabled }
+    }
+
+    suspend fun setTalkMode(mode: TalkMode) {
+        context.relayDataStore.edit { it[Keys.TALK_MODE] = mode.name }
+    }
+
+    suspend fun setMeshRadioMode(mode: MeshRadioMode) {
+        context.relayDataStore.edit { it[Keys.MESH_RADIO_MODE] = mode.name }
+    }
+
+    suspend fun setGroupAdmin(enabled: Boolean) {
+        context.relayDataStore.edit { it[Keys.IS_GROUP_ADMIN] = enabled }
+    }
+
+    suspend fun setAdminPin(pin: String) {
+        context.relayDataStore.edit {
+            it[Keys.ADMIN_PIN] = pin.trim().take(16).ifBlank { "1234" }
+        }
+    }
+
+    suspend fun setGpsMode(mode: GpsMode) {
+        context.relayDataStore.edit { it[Keys.GPS_MODE] = mode.name }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {

@@ -9,11 +9,16 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.RelayTalkApp
 import com.example.audio.PlaybackRequest
+import com.example.core.AdminAction
+import com.example.core.GeoUtils
+import com.example.core.GpsMode
 import com.example.core.IncomingCallAlert
 import com.example.core.LogCategory
 import com.example.core.LogEntry
+import com.example.core.MeshRadioMode
 import com.example.core.PeerInfo
 import com.example.core.RadioSnapshot
+import com.example.core.TalkMode
 import com.example.core.VoiceCrypto
 import com.example.data.AppSettings
 import com.example.data.AvatarUtils
@@ -22,6 +27,7 @@ import com.example.data.VoiceClipEntity
 import com.example.network.SmartRelayEngine
 import com.example.service.WalkieForegroundService
 import com.example.ui.theme.ThemeMode
+import com.example.widget.RelayWidgetUpdater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -79,6 +85,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _needsMicPermissionPrompt = MutableStateFlow(false)
     val needsMicPermissionPrompt: StateFlow<Boolean> = _needsMicPermissionPrompt.asStateFlow()
 
+    private val _allMandatoryPermissionsGranted = MutableStateFlow(relayEngine.hasAllMandatoryPermissions())
+    val allMandatoryPermissionsGranted: StateFlow<Boolean> = _allMandatoryPermissionsGranted.asStateFlow()
+
     val radioSnapshot: StateFlow<RadioSnapshot> = relayEngine.snapshot
     val incomingCallAlert: StateFlow<IncomingCallAlert?> = relayEngine.incomingCallAlert
     val logs: StateFlow<List<LogEntry>> = logger.entries
@@ -112,6 +121,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _settings.value = resolved
                 relayEngine.applySettings(resolved)
                 syncForegroundService(resolved)
+                RelayWidgetUpdater.updateAll(app)
+            }
+        }
+        viewModelScope.launch {
+            var lastKey = ""
+            radioSnapshot.collect { snap ->
+                val key = "${snap.totalOnlinePeers}|${snap.activeSpeakerId}|${snap.isInExternalCall}|${snap.isTxBlockedByAdmin}|${snap.myLocation?.accuracyMeters?.toInt()}|${snap.gnssSatellitesUsed}"
+                if (key != lastKey) {
+                    lastKey = key
+                    RelayWidgetUpdater.updateAll(app)
+                }
+            }
+        }
+        viewModelScope.launch {
+            isRecording.collect {
+                RelayWidgetUpdater.updateAll(app)
             }
         }
     }
@@ -196,10 +221,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isVolumePttEnabled(): Boolean = _settings.value.volumePttEnabled
 
+    fun isLatchMode(): Boolean = _settings.value.talkMode == TalkMode.LATCH
+
     fun requiredPermissions(): Array<String> = relayEngine.requiredRuntimePermissions()
+
+    fun hasAllMandatoryPermissions(): Boolean = relayEngine.hasAllMandatoryPermissions()
 
     fun onPermissionsResult() {
         _needsMicPermissionPrompt.value = false
+        _allMandatoryPermissionsGranted.value = relayEngine.hasAllMandatoryPermissions()
         relayEngine.refreshReadinessAndRestart()
         audioManager.refreshVolumeState()
     }
@@ -218,8 +248,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return targetId to name
     }
 
+    fun onRemoteToggleTalk(viaVolumeButton: Boolean = false) {
+        if (isRecording.value) {
+            onPttRelease(viaVolumeButton = viaVolumeButton)
+        } else {
+            onPttPressStart(viaVolumeButton = viaVolumeButton)
+        }
+    }
+
     fun onPttPressStart(viaVolumeButton: Boolean = false) {
         if (isRecording.value) return
+        if (audioManager.checkExternalCallActive()) {
+            _toastMessage.value = "Muted — phone or WhatsApp call is active"
+            return
+        }
+        val snap = radioSnapshot.value
+        if (snap.isTxBlockedByAdmin) {
+            audioManager.playChannelBusyTone()
+            _toastMessage.value = if (snap.isChannelMutedByAdmin) {
+                "Channel is quieted by Group Admin"
+            } else {
+                "Your mic is muted by Group Admin"
+            }
+            return
+        }
+        if (snap.isChannelBusyByOther && !snap.isGroupAdmin) {
+            audioManager.playChannelBusyTone()
+            val speaker = snap.activeSpeakerName.ifBlank { "teammate" }
+            _toastMessage.value = "Channel busy — wait until $speaker finishes"
+            return
+        }
+        if (snap.isChannelBusyByOther && snap.isGroupAdmin) {
+            // Group Admin priority override interrupts any active non-admin speaker
+            relayEngine.sendAdminCommand(AdminAction.RELEASE_FLOOR)
+        }
         if (!audioManager.hasMicPermission()) {
             _needsMicPermissionPrompt.value = true
             _toastMessage.value = "Please allow microphone permission to talk."
@@ -322,9 +384,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         audioManager.refreshVolumeState()
     }
 
-    fun saveProfile(displayName: String, role: String, statusNote: String, phoneNumber: String) {
+    fun saveProfile(displayName: String, role: String, @Suppress("UNUSED_PARAMETER") statusNote: String, phoneNumber: String) {
         viewModelScope.launch {
-            settingsStore.updateProfile(displayName, role, statusNote, phoneNumber)
+            settingsStore.updateProfile(displayName, role, relayEngine.computeAutoStatus(), phoneNumber)
             _toastMessage.value = "Profile saved & shared with team"
         }
     }
@@ -378,6 +440,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsStore.setMeshEnabled(enabled) }
     }
 
+    fun setLanEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setLanEnabled(enabled)
+            _toastMessage.value = if (enabled) {
+                "High-Range Hotspot / Wi-Fi LAN ON"
+            } else {
+                "Hotspot / Wi-Fi LAN OFF"
+            }
+        }
+    }
+
     fun setShareLocation(enabled: Boolean) {
         viewModelScope.launch { settingsStore.setShareLocation(enabled) }
     }
@@ -409,6 +482,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsStore.setAutoPlayIncoming(enabled)
             _toastMessage.value = if (enabled) "Incoming voice will play automatically" else "Auto-play paused"
         }
+    }
+
+    fun setTalkMode(mode: TalkMode) {
+        viewModelScope.launch {
+            settingsStore.setTalkMode(mode)
+            _toastMessage.value = if (mode == TalkMode.LATCH) {
+                "Tap / single-press remote mode ON"
+            } else {
+                "Hold-to-Talk mode ON"
+            }
+        }
+    }
+
+    fun setMeshRadioMode(mode: MeshRadioMode) {
+        viewModelScope.launch {
+            settingsStore.setMeshRadioMode(mode)
+            _toastMessage.value = if (mode == MeshRadioMode.STAR) {
+                "Switched to Hub Star Range (Wi-Fi Direct focus)"
+            } else {
+                "Equal Peer Mesh active (no central hub)"
+            }
+        }
+    }
+
+    fun unlockAdmin(enteredPin: String): Boolean {
+        val clean = enteredPin.trim()
+        val expected = _settings.value.adminPin.trim().ifBlank { "1234" }
+        if (clean != expected) {
+            _toastMessage.value = "Incorrect Admin PIN"
+            return false
+        }
+        viewModelScope.launch {
+            settingsStore.setGroupAdmin(true)
+            _toastMessage.value = "Group Admin unlocked — Priority override active"
+        }
+        return true
+    }
+
+    fun lockAdmin() {
+        viewModelScope.launch {
+            settingsStore.setGroupAdmin(false)
+            _toastMessage.value = "Switched back to equal peer member"
+        }
+    }
+
+    fun updateAdminPin(newPin: String) {
+        val clean = newPin.trim()
+        if (clean.length < 4) {
+            _toastMessage.value = "Admin PIN must be at least 4 digits/characters"
+            return
+        }
+        viewModelScope.launch {
+            settingsStore.setAdminPin(clean)
+            _toastMessage.value = "Admin PIN updated (use same PIN on admin device)"
+        }
+    }
+
+    fun adminToggleMutePeer(peer: PeerInfo) {
+        val currentlyMuted = peer.nodeId in radioSnapshot.value.mutedNodeIds
+        val action = if (currentlyMuted) AdminAction.UNMUTE_USER else AdminAction.MUTE_USER
+        relayEngine.sendAdminCommand(action, targetNodeId = peer.nodeId, targetName = peer.displayName)
+        _toastMessage.value = if (currentlyMuted) {
+            "Unmuted ${peer.displayName}"
+        } else {
+            "Muted ${peer.displayName}'s mic"
+        }
+    }
+
+    fun adminToggleMuteAll() {
+        val quiet = radioSnapshot.value.isChannelMutedByAdmin
+        relayEngine.sendAdminCommand(if (quiet) AdminAction.UNMUTE_ALL else AdminAction.MUTE_ALL)
+        _toastMessage.value = if (quiet) "Channel unlocked for everyone" else "Channel quieted (Admin only)"
+    }
+
+    fun adminReleaseFloor() {
+        relayEngine.sendAdminCommand(AdminAction.RELEASE_FLOOR)
+        _toastMessage.value = "Floor reset for all phones"
+    }
+
+    fun setGpsMode(mode: GpsMode) {
+        viewModelScope.launch {
+            settingsStore.setGpsMode(mode)
+            _toastMessage.value = if (mode == GpsMode.HIGH_ACCURACY) {
+                "High GPS enabled (3s · direct GNSS)"
+            } else {
+                "Balanced GPS enabled (saves battery)"
+            }
+        }
+    }
+
+    fun requestFreshGpsFix() {
+        relayEngine.requestFreshGpsFix(broadcastImmediately = true) { fix ->
+            _toastMessage.value = if (fix != null) {
+                "GPS locked (±${fix.accuracyMeters.toInt()} m) & shared"
+            } else {
+                "Still searching for GPS satellites…"
+            }
+            RelayWidgetUpdater.updateAll(app)
+        }
+    }
+
+    fun clearGpsTrail() {
+        relayEngine.clearGpsTrail()
+        _toastMessage.value = "Breadcrumb trail cleared"
+    }
+
+    fun shareMyGpsPin(threadId: String = SmartRelayEngine.TEAM_THREAD_ID) {
+        val fix = radioSnapshot.value.myLocation
+        if (fix == null) {
+            _toastMessage.value = "Acquiring GPS fix — try again in a moment"
+            relayEngine.requestFreshGpsFix(broadcastImmediately = true)
+            return
+        }
+        val coords = GeoUtils.formatCoordinates(fix.latitude, fix.longitude)
+        val altText = fix.altitudeMeters?.let { " · Alt ${it.toInt()}m" } ?: ""
+        val satsText = if (radioSnapshot.value.gnssSatellitesUsed > 0) " · ${radioSnapshot.value.gnssSatellitesUsed} sats" else ""
+        val message = "GPS Pin: $coords (±${fix.accuracyMeters.toInt()}m$altText$satsText)\nhttps://maps.google.com/?q=${fix.latitude},${fix.longitude}"
+        val recipientId = if (threadId == SmartRelayEngine.TEAM_THREAD_ID) "" else threadId
+        relayEngine.sendChatMessage(message, recipientId)
+        _toastMessage.value = "GPS pin shared with ${if (recipientId.isBlank()) "team" else "teammate"}"
     }
 
     fun setThemeMode(mode: ThemeMode) {

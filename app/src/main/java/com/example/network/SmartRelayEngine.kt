@@ -22,11 +22,13 @@ import com.example.audio.LiveVoiceChunk
 import com.example.audio.PlaybackRequest
 import com.example.audio.RecordedVoiceClip
 import com.example.audio.VoiceAudioManager
+import com.example.core.AdminAction
 import com.example.core.DerivedTeamKeys
 import com.example.core.EventLogger
 import com.example.core.ImaAdpcmCodec
 import com.example.core.IncomingCallAlert
 import com.example.core.InternetState
+import com.example.core.LanState
 import com.example.core.LiveRoutePulse
 import com.example.core.LogCategory
 import com.example.core.MeshState
@@ -106,7 +108,9 @@ class SmartRelayEngine(
 
     private val knownPeers = ConcurrentHashMap<String, PeerInfo>()
     private val liveReceiveBuffers = ConcurrentHashMap<String, LiveReceiveBuffer>()
+    private val packetOriginLanIp = ConcurrentHashMap<String, String>()
     private var directEndpoints: List<DirectMeshEndpoint> = emptyList()
+    private var lanPeers: List<LanPeer> = emptyList()
     private val pulseCounter = AtomicLong(1L)
 
     private class LiveReceiveBuffer(
@@ -131,6 +135,8 @@ class SmartRelayEngine(
     private var heartbeatJob: Job? = null
     private var profileJob: Job? = null
     private var locationObserveJob: Job? = null
+    private var callObserveJob: Job? = null
+    private var floorLeaseJob: Job? = null
     private var receiversRegistered = false
 
     private val internetTransport = MqttInternetTransport(
@@ -205,11 +211,66 @@ class SmartRelayEngine(
         }
     )
 
+    private val lanTransport = LocalLanMeshTransport(
+        context = context,
+        logger = logger,
+        onSnapshotChanged = { lanSnap ->
+            lanPeers = lanSnap.peers
+            val now = System.currentTimeMillis()
+            val activeLanIds = lanSnap.peers.map { it.nodeId }.toSet()
+            val activeMeshIds = directEndpoints.map { it.nodeId }.toSet()
+
+            for (lp in lanSnap.peers) {
+                val existing = knownPeers[lp.nodeId]
+                knownPeers[lp.nodeId] = (existing ?: PeerInfo(
+                    nodeId = lp.nodeId,
+                    displayName = lp.displayName,
+                    viaMesh = true,
+                    viaInternet = false,
+                    lastSeenMs = now,
+                    hopsAway = 1,
+                    isDirectMesh = true,
+                    isOnline = true
+                )).copy(
+                    displayName = lp.displayName,
+                    viaMesh = true,
+                    isDirectMesh = true,
+                    hopsAway = 1,
+                    lastSeenMs = now,
+                    isOnline = true
+                )
+            }
+            knownPeers.entries.forEach { (id, info) ->
+                if (info.isDirectMesh && id !in activeLanIds && id !in activeMeshIds) {
+                    knownPeers[id] = info.copy(isDirectMesh = false)
+                }
+            }
+            _snapshot.update { s ->
+                s.copy(
+                    lanState = lanSnap.state,
+                    lanPeerCount = lanSnap.peers.size,
+                    lanMyIp = lanSnap.myIp,
+                    lanGatewayIp = lanSnap.gatewayIp,
+                    lanIsHotspotHost = lanSnap.isHotspotHost,
+                    lanRssiDbm = lanSnap.rssiDbm,
+                    lanStatusNote = lanSnap.statusNote
+                )
+            }
+            recomputeDerivedState()
+        },
+        onPacketReceived = { senderIp, bytes ->
+            handleIncomingRaw(bytes, fromInternet = false, fromEndpointId = null, fromLanIp = senderIp)
+        }
+    )
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             scope.launch {
                 delay(300)
                 refreshHardwareStatus()
+                if (started && currentSettings.lanEnabled) {
+                    lanTransport.nudgeRefresh()
+                }
                 if (started && currentSettings.internetEnabled) {
                     internetTransport.onNetworkChanged()
                 }
@@ -223,6 +284,9 @@ class SmartRelayEngine(
             scope.launch {
                 delay(300)
                 refreshHardwareStatus()
+                if (started && currentSettings.lanEnabled) {
+                    lanTransport.nudgeRefresh()
+                }
                 if (started && currentSettings.internetEnabled) {
                     internetTransport.onNetworkChanged()
                 }
@@ -243,6 +307,9 @@ class SmartRelayEngine(
         override fun onReceive(context: Context?, intent: Intent?) {
             refreshHardwareStatus()
             if (!started) return
+            if (currentSettings.lanEnabled) {
+                lanTransport.nudgeRefresh()
+            }
             if (intent?.action == WifiManager.NETWORK_STATE_CHANGED_ACTION) {
                 if (currentSettings.meshEnabled && directEndpoints.isEmpty()) {
                     meshTransport.recoverAfterNetworkChange(
@@ -265,11 +332,12 @@ class SmartRelayEngine(
             scope.launch { loadCachedRoster() }
             registerMonitors()
             startLocationObserver()
+            startAudioStateObserver()
             startHeartbeat()
             startProfileRefreshLoop()
             logger.log(
                 LogCategory.SYSTEM,
-                "Smart Radio started on ${VoiceCrypto.normalizeChannel(settings.channelCode)} (voice, private call, chat & photos)."
+                "Smart Radio started on ${VoiceCrypto.normalizeChannel(settings.channelCode)} (live floor lock, auto-status & call mute)."
             )
         }
 
@@ -287,19 +355,44 @@ class SmartRelayEngine(
             settings.phoneNumber != currentSettings.phoneNumber ||
             settings.avatarBase64 != currentSettings.avatarBase64
         val locationPrefChanged = settings.shareLocation != currentSettings.shareLocation
+        val gpsModeChanged = settings.gpsMode != currentSettings.gpsMode
+        val radioModeChanged = settings.meshRadioMode != currentSettings.meshRadioMode
 
         currentSettings = settings
         audioManager.setRogerBeepEnabled(settings.rogerBeep)
+        locationTracker.setMode(settings.gpsMode)
+        if (gpsModeChanged) {
+            _snapshot.update { it.copy(gpsMode = settings.gpsMode) }
+        }
 
         if (channelChanged) {
             currentKeys = VoiceCrypto.deriveKeys(settings.channelCode, settings.passphrase)
             knownPeers.clear()
+            _snapshot.update {
+                it.copy(
+                    isMutedByAdmin = false,
+                    isChannelMutedByAdmin = false,
+                    mutedNodeIds = emptySet(),
+                    adminNotice = ""
+                )
+            }
             logger.log(
                 LogCategory.SYSTEM,
                 "Switched to channel ${VoiceCrypto.normalizeChannel(settings.channelCode)}."
             )
             internetTransport.stop()
             meshTransport.stop()
+            lanTransport.stop()
+        } else if (radioModeChanged) {
+            logger.log(LogCategory.MESH, "Switching radio mode to ${settings.meshRadioMode.label}...")
+            meshTransport.stop()
+        }
+        val adminChanged = settings.isGroupAdmin != _snapshot.value.isGroupAdmin
+        if (adminChanged) {
+            _snapshot.update { it.copy(isGroupAdmin = settings.isGroupAdmin) }
+        }
+        if (profileChanged && started && currentSettings.lanEnabled) {
+            lanTransport.updateIdentity(settings.displayName)
         }
 
         if (started) {
@@ -321,9 +414,12 @@ class SmartRelayEngine(
         heartbeatJob?.cancel()
         profileJob?.cancel()
         locationObserveJob?.cancel()
+        callObserveJob?.cancel()
+        floorLeaseJob?.cancel()
         locationTracker.stop()
         internetTransport.stop()
         meshTransport.stop()
+        lanTransport.stop()
         unregisterMonitors()
         logger.log(LogCategory.SYSTEM, "Radio stopped.")
     }
@@ -337,6 +433,9 @@ class SmartRelayEngine(
         if (started) {
             applyLocationState()
             applyTransports()
+            if (currentSettings.lanEnabled) {
+                lanTransport.nudgeRefresh()
+            }
             if (currentSettings.internetEnabled) {
                 internetTransport.nudgeReconnect()
             }
@@ -415,7 +514,8 @@ class SmartRelayEngine(
                 nearbyCount = directEndpoints.size,
                 streamId = chunk.streamId,
                 seq = chunk.seq,
-                isFinal = chunk.isFinal
+                isFinal = chunk.isFinal,
+                isAdmin = currentSettings.isGroupAdmin
             )
             val bytes = envelope.toJsonBytes()
             val (meshSent, inetSent) = transmitBytes(bytes)
@@ -661,12 +761,14 @@ class SmartRelayEngine(
 
     private fun transmitBytes(bytes: ByteArray): Pair<Int, Boolean> {
         val meshSent = if (currentSettings.meshEnabled) meshTransport.broadcast(bytes) else 0
+        val lanSent = if (currentSettings.lanEnabled) lanTransport.broadcast(bytes) else 0
         val inetSent = if (currentSettings.internetEnabled) internetTransport.publish(bytes) else false
-        return meshSent to inetSent
+        return (meshSent + lanSent) to inetSent
     }
 
     private fun formatSendLabel(meshSent: Int, inetSent: Boolean): String = when {
-        meshSent > 0 && inetSent -> "Mesh ($meshSent) + Net"
+        meshSent > 0 && inetSent -> "Offline ($meshSent) + Net"
+        meshSent > 0 && lanPeers.isNotEmpty() -> "Hotspot LAN ($meshSent)"
         meshSent > 0 -> "Nearby Mesh ($meshSent)"
         inetSent -> "Internet Bridge"
         else -> "Saved offline"
@@ -682,7 +784,8 @@ class SmartRelayEngine(
     private fun handleIncomingRaw(
         rawBytes: ByteArray,
         fromInternet: Boolean,
-        fromEndpointId: String?
+        fromEndpointId: String?,
+        fromLanIp: String? = null
     ) {
         scope.launch {
             val env = RelayEnvelope.fromJsonBytes(rawBytes) ?: return@launch
@@ -697,6 +800,15 @@ class SmartRelayEngine(
                 return@launch
             }
 
+            if (fromLanIp != null && currentSettings.lanEnabled) {
+                if (packetOriginLanIp.size > 512) packetOriginLanIp.clear()
+                packetOriginLanIp[env.msgId] = fromLanIp
+                // Reflect directly to other LAN peers so isolated OEM hotspots stay 100% connected
+                if (lanPeers.size >= 2) {
+                    lanTransport.reflectToOtherPeers(rawBytes, fromLanIp)
+                }
+            }
+
             when (env.type) {
                 PacketType.PRESENCE -> handlePresence(env, decrypted, fromInternet, fromEndpointId)
                 PacketType.PROFILE -> handleProfile(env, decrypted, fromInternet, fromEndpointId)
@@ -705,7 +817,9 @@ class SmartRelayEngine(
                 PacketType.CALL_PING -> handleCallPing(env, fromInternet, fromEndpointId)
                 PacketType.CHAT -> handleChat(env, decrypted, fromInternet, fromEndpointId)
                 PacketType.PHOTO -> handlePhoto(env, decrypted, fromInternet, fromEndpointId)
+                PacketType.ADMIN_CMD -> handleAdminCmd(env, decrypted, fromInternet, fromEndpointId)
             }
+            packetOriginLanIp.remove(env.msgId)
         }
     }
 
@@ -765,24 +879,50 @@ class SmartRelayEngine(
             buffer.chunks[env.seq] = pcm
         }
 
+        // Admin Priority Override: if the Group Admin speaks live, preempt any non-admin speaker immediately!
+        if (env.isAdmin && !env.isFinal && audioManager.isRecording.value && !currentSettings.isGroupAdmin) {
+            audioManager.cancelRecording()
+            _snapshot.update { it.copy(adminNotice = "Admin ${env.senderName} took priority") }
+            logger.log(LogCategory.SYSTEM, "Admin ${env.senderName} took priority — local mic paused.")
+        }
+
+        // Strict half-duplex floor lock: while this speaker is live, others cannot talk (unless Admin overrides)
+        if (env.isFinal) {
+            releaseSpeakerFloor(env.senderId)
+        } else {
+            lockSpeakerFloor(env.senderId, env.senderName, isAdmin = env.isAdmin)
+        }
+
         if (isNewStream) {
+            val labelName = if (env.isAdmin) "ADMIN · ${env.senderName}" else env.senderName
             WalkieForegroundService.showLiveSpeakerAlert(
                 context = context,
-                speakerName = env.senderName,
+                speakerName = labelName,
                 isPrivate = env.isPrivate,
                 routeLabel = routeText
             )
-            emitPulse("LIVE RX from ${env.senderName}", !fromInternet, false, fromInternet, false)
-            logger.log(LogCategory.AUDIO, "Live ${if (env.isPrivate) "private " else ""}voice from ${env.senderName} ($routeText)")
+            emitPulse(
+                if (env.isAdmin) "ADMIN PRIORITY · ${env.senderName}" else "LIVE RX from ${env.senderName}",
+                !fromInternet,
+                false,
+                fromInternet,
+                false
+            )
+            logger.log(LogCategory.AUDIO, "Live ${if (env.isAdmin) "ADMIN " else ""}${if (env.isPrivate) "private " else ""}voice from ${env.senderName} ($routeText)")
         }
 
-        // Auto-play live audio immediately regardless of whether user is active or screen is off!
+        // Auto-play live audio immediately regardless of whether user is active or screen is off
+        // (automatically muted if the user is on a regular phone or WhatsApp call)
         if (currentSettings.autoPlayIncoming) {
             audioManager.enqueueLiveChunk(
                 LiveChunkPlaybackRequest(
                     streamId = streamKey,
                     seq = env.seq,
-                    senderName = if (env.isPrivate) "${env.senderName} (Private)" else env.senderName,
+                    senderName = when {
+                        env.isAdmin -> "ADMIN · ${env.senderName}"
+                        env.isPrivate -> "${env.senderName} (Private)"
+                        else -> env.senderName
+                    },
                     pcmSamples = pcm,
                     sampleRate = env.sampleRate,
                     isFinal = env.isFinal
@@ -801,11 +941,198 @@ class SmartRelayEngine(
         }
     }
 
+    fun sendAdminCommand(action: AdminAction, targetNodeId: String = "", targetName: String = "") {
+        if (!currentSettings.isGroupAdmin) return
+        scope.launch {
+            val msgId = UUID.randomUUID().toString()
+            seenMessageIds.add(msgId)
+            val pinHash = VoiceCrypto.adminPinHash(currentSettings.channelCode, currentSettings.adminPin)
+            val payload = JSONObject().apply {
+                put("act", action.wire)
+                put("tid", targetNodeId)
+                put("tn", targetName)
+                put("ph", pinHash)
+            }.toString().toByteArray(StandardCharsets.UTF_8)
+
+            val encrypted = VoiceCrypto.encrypt(payload, currentKeys.aesKey)
+            val env = RelayEnvelope(
+                msgId = msgId,
+                type = PacketType.ADMIN_CMD,
+                senderId = currentSettings.nodeId,
+                senderName = currentSettings.displayName.ifBlank { "Admin" },
+                timestampMs = System.currentTimeMillis(),
+                ttl = RelayEnvelope.DEFAULT_TTL,
+                routeTrail = listOf(currentSettings.displayName.ifBlank { "Admin" }),
+                encryptedPayloadB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                hasInternet = _snapshot.value.internetState == InternetState.ONLINE,
+                nearbyCount = directEndpoints.size + lanPeers.size,
+                isAdmin = true
+            )
+            applyAdminActionLocally(action, targetNodeId, env.senderName, targetName)
+            val (meshSent, inetSent) = transmitBytes(env.toJsonBytes())
+            logger.log(LogCategory.SYSTEM, "Admin command ${action.wire} sent (${formatSendLabel(meshSent, inetSent)}).")
+        }
+    }
+
+    private fun handleAdminCmd(
+        env: RelayEnvelope,
+        plainBytes: ByteArray,
+        fromInternet: Boolean,
+        fromEndpointId: String?
+    ) {
+        // Relay silently across every equal peer node so offline phones get Admin updates immediately
+        forwardPacketIfAllowed(env, fromInternet, fromEndpointId, isVoice = false)
+
+        val obj = runCatching { JSONObject(String(plainBytes, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+        val action = AdminAction.fromWire(obj.optString("act", "")) ?: return
+        val receivedHash = obj.optString("ph", "")
+        val expectedHash = VoiceCrypto.adminPinHash(currentSettings.channelCode, currentSettings.adminPin)
+        if (receivedHash != expectedHash) {
+            logger.log(LogCategory.SYSTEM, "Ignored unauthorized admin command from ${env.senderName}.")
+            return
+        }
+        val targetNodeId = obj.optString("tid", "")
+        val targetName = obj.optString("tn", "")
+        applyAdminActionLocally(action, targetNodeId, env.senderName, targetName)
+        logger.log(LogCategory.SYSTEM, "Admin ${env.senderName} applied ${action.wire}.")
+    }
+
+    private fun applyAdminActionLocally(
+        action: AdminAction,
+        targetNodeId: String,
+        adminName: String,
+        targetName: String
+    ) {
+        when (action) {
+            AdminAction.MUTE_USER -> {
+                if (targetNodeId.isBlank()) return
+                val isMe = targetNodeId == currentSettings.nodeId
+                if (isMe && !currentSettings.isGroupAdmin && audioManager.isRecording.value) {
+                    audioManager.cancelRecording()
+                }
+                _snapshot.update { s ->
+                    s.copy(
+                        mutedNodeIds = s.mutedNodeIds + targetNodeId,
+                        isMutedByAdmin = if (isMe) true else s.isMutedByAdmin,
+                        adminNotice = if (isMe) "Muted by Admin $adminName" else "Admin muted ${targetName.ifBlank { "member" }}"
+                    )
+                }
+            }
+            AdminAction.UNMUTE_USER -> {
+                if (targetNodeId.isBlank()) return
+                val isMe = targetNodeId == currentSettings.nodeId
+                _snapshot.update { s ->
+                    s.copy(
+                        mutedNodeIds = s.mutedNodeIds - targetNodeId,
+                        isMutedByAdmin = if (isMe) false else s.isMutedByAdmin,
+                        adminNotice = if (isMe) "Unmuted by Admin $adminName" else ""
+                    )
+                }
+            }
+            AdminAction.MUTE_ALL -> {
+                if (!currentSettings.isGroupAdmin && audioManager.isRecording.value) {
+                    audioManager.cancelRecording()
+                }
+                _snapshot.update { s ->
+                    s.copy(
+                        isChannelMutedByAdmin = true,
+                        adminNotice = "Channel quieted by Admin $adminName"
+                    )
+                }
+            }
+            AdminAction.UNMUTE_ALL -> {
+                _snapshot.update { s ->
+                    s.copy(
+                        isChannelMutedByAdmin = false,
+                        isMutedByAdmin = false,
+                        mutedNodeIds = emptySet(),
+                        adminNotice = "Channel unlocked by Admin $adminName"
+                    )
+                }
+            }
+            AdminAction.RELEASE_FLOOR -> {
+                if (audioManager.isRecording.value && !currentSettings.isGroupAdmin) {
+                    audioManager.cancelRecording()
+                }
+                floorLeaseJob?.cancel()
+                floorLeaseJob = null
+                _snapshot.update {
+                    it.copy(
+                        activeSpeakerId = "",
+                        activeSpeakerName = "",
+                        activeSpeakerIsAdmin = false,
+                        adminNotice = "Floor reset by Admin $adminName"
+                    )
+                }
+            }
+        }
+        recomputeDerivedState()
+    }
+
+    private fun lockSpeakerFloor(speakerId: String, speakerName: String, isAdmin: Boolean = false) {
+        val current = _snapshot.value
+        if (!isAdmin && current.activeSpeakerIsAdmin && current.activeSpeakerId != speakerId) {
+            // Non-admin speaker cannot overwrite an active Admin speaker lock
+            return
+        }
+        floorLeaseJob?.cancel()
+        _snapshot.update {
+            it.copy(
+                activeSpeakerId = speakerId,
+                activeSpeakerName = speakerName,
+                activeSpeakerIsAdmin = isAdmin
+            )
+        }
+        recomputeDerivedState()
+        // Auto-release lease if final packet drops so channel never stays stuck busy
+        floorLeaseJob = scope.launch {
+            delay(2_300L)
+            releaseSpeakerFloor(speakerId)
+        }
+    }
+
+    private fun releaseSpeakerFloor(speakerId: String) {
+        val current = _snapshot.value.activeSpeakerId
+        if (current.isNotBlank() && current != speakerId) return
+        floorLeaseJob?.cancel()
+        floorLeaseJob = null
+        _snapshot.update {
+            it.copy(
+                activeSpeakerId = "",
+                activeSpeakerName = "",
+                activeSpeakerIsAdmin = false
+            )
+        }
+        recomputeDerivedState()
+    }
+
+    fun hasAllMandatoryPermissions(): Boolean {
+        val micOk = audioManager.hasMicPermission()
+        val locOk = locationTracker.hasLocationPermission()
+        val nearbyOk = hasNearbyPermissions()
+        return micOk && locOk && nearbyOk
+    }
+
+    fun computeAutoStatus(): String {
+        val s = _snapshot.value
+        return when {
+            audioManager.isInExternalCall.value -> "In a Call"
+            audioManager.isRecording.value -> "Talking Live"
+            audioManager.isPlaying.value -> "Listening"
+            s.isBridgeActive -> "Online · Bridge"
+            s.lanPeerCount > 0 -> "Online · Hotspot LAN"
+            s.directMeshCount > 0 -> "Online · Mesh"
+            s.internetState == InternetState.ONLINE -> "Online · Net"
+            else -> "Away · Scanning"
+        }
+    }
+
     private suspend fun finalizeLiveReceiveBuffer(buffer: LiveReceiveBuffer) {
         if (buffer.finalized) return
         buffer.finalized = true
         buffer.idleJob?.cancel()
         liveReceiveBuffers.remove(buffer.streamId)
+        releaseSpeakerFloor(buffer.senderId)
         WalkieForegroundService.clearLiveSpeakerAlert(context)
 
         val ordered = synchronized(buffer.chunks) { buffer.chunks.values.toList() }
@@ -989,8 +1316,13 @@ class SmartRelayEngine(
         val lng = if (hasLng) meta?.optDouble("lng") else null
         val acc = if (meta?.has("acc") == true && !meta.isNull("acc")) meta.optDouble("acc").toFloat() else null
         val locTs = if (meta?.has("lts") == true && !meta.isNull("lts")) meta.optLong("lts") else null
+        val alt = if (meta?.has("alt") == true && !meta.isNull("alt")) meta.optDouble("alt") else null
+        val spd = if (meta?.has("spd") == true && !meta.isNull("spd")) meta.optDouble("spd").toFloat() else null
+        val brg = if (meta?.has("brg") == true && !meta.isNull("brg")) meta.optDouble("brg").toFloat() else null
+        val sats = if (meta?.has("sats") == true && !meta.isNull("sats")) meta.optInt("sats") else null
         val hasInet = meta?.optBoolean("inet", env.hasInternet) ?: env.hasInternet
         val nc = meta?.optInt("nc", env.nearbyCount) ?: env.nearbyCount
+        val peerIsAdmin = meta?.optBoolean("adm", env.isAdmin) ?: env.isAdmin
 
         val hops = (env.maxTtl - env.ttl).coerceAtLeast(1)
         val isDirect = !fromInternet && env.routeTrail.size <= 1
@@ -1021,7 +1353,12 @@ class SmartRelayEngine(
             longitude = lng ?: existing?.longitude,
             locationAccuracy = acc ?: existing?.locationAccuracy,
             locationUpdatedMs = locTs ?: existing?.locationUpdatedMs,
-            isOnline = true
+            altitudeMeters = alt ?: existing?.altitudeMeters,
+            speedMps = spd ?: existing?.speedMps,
+            bearingDeg = brg ?: existing?.bearingDeg,
+            satellitesUsed = sats ?: existing?.satellitesUsed ?: 0,
+            isOnline = true,
+            isAdmin = peerIsAdmin
         )
         knownPeers[env.senderId] = updated
         persistPeer(updated)
@@ -1050,7 +1387,8 @@ class SmartRelayEngine(
             phoneNumber = obj.optString("ph", existing?.phoneNumber ?: ""),
             avatarBase64 = obj.optString("av", existing?.avatarBase64 ?: ""),
             lastSeenMs = now,
-            isOnline = true
+            isOnline = true,
+            isAdmin = obj.optBoolean("adm", existing?.isAdmin ?: env.isAdmin)
         )
         knownPeers[env.senderId] = updated
         persistPeer(updated)
@@ -1169,14 +1507,20 @@ class SmartRelayEngine(
             meshTransport.broadcast(outBytes, excludeEndpointId = fromEndpointId)
         } else 0
 
+        val originLanIp = packetOriginLanIp[env.msgId]
+        val lanCount = if (currentSettings.lanEnabled && originLanIp == null) {
+            lanTransport.broadcast(outBytes)
+        } else 0
+
         val inetForwarded = if (!fromInternet && currentSettings.internetEnabled) {
             internetTransport.publish(outBytes)
         } else false
 
-        if (isVoice && (meshCount > 0 || inetForwarded)) {
+        val totalOffline = meshCount + lanCount
+        if (isVoice && (totalOffline > 0 || inetForwarded)) {
             logger.log(LogCategory.RELAY, "Auto-bridged ${env.senderName} (TTL ${updatedEnv.ttl}).")
         }
-        return meshCount to inetForwarded
+        return totalOffline to inetForwarded
     }
 
     private suspend fun sendPresenceBeat() {
@@ -1184,17 +1528,24 @@ class SmartRelayEngine(
         val msgId = UUID.randomUUID().toString()
         seenMessageIds.add(msgId)
         val fix = if (currentSettings.shareLocation) locationTracker.currentFix.value else null
+        val autoStatus = computeAutoStatus()
         val meta = JSONObject().apply {
             put("name", currentSettings.displayName.ifBlank { "Phone" })
             put("role", currentSettings.role)
-            put("st", currentSettings.statusNote.ifBlank { "Available" })
+            put("st", autoStatus)
             put("inet", _snapshot.value.internetState == InternetState.ONLINE)
-            put("nc", directEndpoints.size)
+            put("nc", directEndpoints.size + lanPeers.size)
+            put("adm", currentSettings.isGroupAdmin)
             if (fix != null) {
                 put("lat", fix.latitude)
                 put("lng", fix.longitude)
                 put("acc", fix.accuracyMeters.toDouble())
                 put("lts", fix.timestampMs)
+                fix.altitudeMeters?.let { put("alt", it) }
+                fix.speedMps?.let { put("spd", it.toDouble()) }
+                fix.bearingDeg?.let { put("brg", it.toDouble()) }
+                if (fix.satellitesUsed > 0) put("sats", fix.satellitesUsed)
+                put("prov", fix.provider)
             }
         }.toString().toByteArray(StandardCharsets.UTF_8)
 
@@ -1221,9 +1572,10 @@ class SmartRelayEngine(
         val obj = JSONObject().apply {
             put("name", currentSettings.displayName.ifBlank { "Phone" })
             put("role", currentSettings.role)
-            put("st", currentSettings.statusNote.ifBlank { "Available" })
+            put("st", computeAutoStatus())
             put("ph", currentSettings.phoneNumber)
             put("av", currentSettings.avatarBase64)
+            put("adm", currentSettings.isGroupAdmin)
         }.toString().toByteArray(StandardCharsets.UTF_8)
 
         val encrypted = VoiceCrypto.encrypt(obj, currentKeys.aesKey)
@@ -1296,10 +1648,32 @@ class SmartRelayEngine(
     private fun startLocationObserver() {
         locationObserveJob?.cancel()
         locationObserveJob = scope.launch {
-            locationTracker.currentFix.collect { fix ->
-                _snapshot.update { it.copy(myLocation = fix) }
-                if (fix != null && started && currentSettings.shareLocation) {
-                    sendPresenceBeat()
+            launch {
+                locationTracker.currentFix.collect { fix ->
+                    _snapshot.update { it.copy(myLocation = fix) }
+                    if (fix != null && started && currentSettings.shareLocation) {
+                        sendPresenceBeat()
+                    }
+                }
+            }
+            launch {
+                locationTracker.gnssTelemetry.collect { gnss ->
+                    _snapshot.update {
+                        it.copy(
+                            gnssSatellitesUsed = gnss.satellitesUsed,
+                            gnssSatellitesInView = gnss.satellitesInView
+                        )
+                    }
+                }
+            }
+            launch {
+                locationTracker.locationTrail.collect { trail ->
+                    _snapshot.update { it.copy(locationTrail = trail) }
+                }
+            }
+            launch {
+                locationTracker.headingDeg.collect { heading ->
+                    _snapshot.update { it.copy(compassHeadingDeg = heading) }
                 }
             }
         }
@@ -1307,9 +1681,31 @@ class SmartRelayEngine(
 
     private fun applyLocationState() {
         val hasLocPerm = locationTracker.hasLocationPermission()
-        _snapshot.update { it.copy(locationPermissionGranted = hasLocPerm) }
+        locationTracker.setMode(currentSettings.gpsMode)
+        _snapshot.update {
+            it.copy(
+                locationPermissionGranted = hasLocPerm,
+                gpsMode = currentSettings.gpsMode
+            )
+        }
         if (currentSettings.shareLocation && hasLocPerm) locationTracker.start() else locationTracker.stop()
     }
+
+    fun requestFreshGpsFix(broadcastImmediately: Boolean = true, onDone: ((com.example.core.LocationFix?) -> Unit)? = null) {
+        locationTracker.requestImmediateFix { fix ->
+            if (fix != null && broadcastImmediately && started) {
+                scope.launch { sendPresenceBeat() }
+            }
+            onDone?.invoke(fix)
+        }
+    }
+
+    fun clearGpsTrail() {
+        locationTracker.clearTrail()
+    }
+
+    fun currentChannelName(): String =
+        VoiceCrypto.normalizeChannel(currentSettings.channelCode.ifBlank { "TEAM-1" })
 
     private fun startHeartbeat() {
         heartbeatJob?.cancel()
@@ -1350,6 +1746,16 @@ class SmartRelayEngine(
             internetTransport.stop()
         }
 
+        if (currentSettings.lanEnabled) {
+            lanTransport.start(
+                nodeId = currentSettings.nodeId,
+                displayName = currentSettings.displayName.ifBlank { "Phone" },
+                channelHash = currentKeys.topicHash.take(16)
+            )
+        } else {
+            lanTransport.stop()
+        }
+
         if (!currentSettings.meshEnabled) {
             meshTransport.stop()
         } else if (!hasNearbyPermissions()) {
@@ -1370,10 +1776,34 @@ class SmartRelayEngine(
             meshTransport.start(
                 serviceId = currentKeys.serviceId,
                 nodeId = currentSettings.nodeId,
-                displayName = currentSettings.displayName.ifBlank { "Phone" }
+                displayName = currentSettings.displayName.ifBlank { "Phone" },
+                radioMode = currentSettings.meshRadioMode
             )
         }
         recomputeDerivedState()
+    }
+
+    private fun startAudioStateObserver() {
+        callObserveJob?.cancel()
+        callObserveJob = scope.launch {
+            launch {
+                audioManager.isInExternalCall.collect { inCall ->
+                    _snapshot.update { it.copy(isInExternalCall = inCall) }
+                    recomputeDerivedState()
+                    if (started) sendPresenceBeat()
+                }
+            }
+            launch {
+                audioManager.isRecording.collect {
+                    recomputeDerivedState()
+                }
+            }
+            launch {
+                audioManager.isPlaying.collect {
+                    recomputeDerivedState()
+                }
+            }
+        }
     }
 
     private fun refreshHardwareStatus() {
@@ -1401,8 +1831,9 @@ class SmartRelayEngine(
 
     private fun recomputeDerivedState() {
         val s = _snapshot.value
-        val directList = directEndpoints.map { ep ->
-            knownPeers[ep.nodeId]?.copy(isDirectMesh = true, viaMesh = true, hopsAway = 1, isOnline = true)
+        val directMap = LinkedHashMap<String, PeerInfo>()
+        for (ep in directEndpoints) {
+            directMap[ep.nodeId] = knownPeers[ep.nodeId]?.copy(isDirectMesh = true, viaMesh = true, hopsAway = 1, isOnline = true)
                 ?: PeerInfo(
                     nodeId = ep.nodeId,
                     displayName = ep.displayName,
@@ -1413,6 +1844,19 @@ class SmartRelayEngine(
                     isOnline = true
                 )
         }
+        for (lp in lanPeers) {
+            directMap[lp.nodeId] = knownPeers[lp.nodeId]?.copy(isDirectMesh = true, viaMesh = true, hopsAway = 1, isOnline = true)
+                ?: PeerInfo(
+                    nodeId = lp.nodeId,
+                    displayName = lp.displayName,
+                    viaMesh = true,
+                    lastSeenMs = lp.lastSeenMs,
+                    hopsAway = 1,
+                    isDirectMesh = true,
+                    isOnline = true
+                )
+        }
+        val directList = directMap.values.toList()
         val allList = knownPeers.values.sortedWith(
             compareByDescending<PeerInfo> { it.isOnline }
                 .thenByDescending { it.isDirectMesh }
@@ -1426,8 +1870,14 @@ class SmartRelayEngine(
         } else ""
 
         val ruleText = when {
+            bridgeActive && s.lanPeerCount > 0 ->
+                "Bridging ${directList.size} offline phone${if (directList.size == 1) "" else "s"} via Hotspot LAN + Mesh ↔ Internet"
             bridgeActive -> "You are bridging ${directList.size} nearby offline phone${if (directList.size == 1) "" else "s"} ↔ Internet"
             activeGateway.isNotBlank() -> "No internet here · Reaching team through $activeGateway (Bridge)"
+            s.lanState == LanState.CONNECTED -> {
+                val sig = if (s.lanRssiDbm < 0) " (${s.lanRssiDbm} dBm)" else if (s.lanIsHotspotHost) " (Host)" else ""
+                "High-Range Hotspot LAN active · ${s.lanPeerCount} phone${if (s.lanPeerCount == 1) "" else "s"}$sig"
+            }
             s.internetState == InternetState.ONLINE && allList.any { it.isOnline && it.viaInternet } ->
                 "Connected to remote team via encrypted Internet Bridge"
             directList.size >= 2 ->
@@ -1435,11 +1885,11 @@ class SmartRelayEngine(
             directList.size == 1 ->
                 "Direct offline link active · Voice, chat & photos ready"
             s.internetState == InternetState.ONLINE ->
-                "Internet Bridge ready · Scanning nearby Bluetooth & Wi-Fi"
+                "Internet Bridge ready · Scanning nearby & Hotspot LAN"
             s.meshState == MeshState.SCANNING ->
-                "Offline mode · Scanning nearby team phones automatically"
+                "Offline mode · Scanning nearby & Hotspot LAN automatically"
             else ->
-                "Waiting for nearby radios or internet connection"
+                "Waiting for nearby radios, Hotspot LAN, or internet"
         }
 
         val issues = buildList {
@@ -1496,7 +1946,9 @@ class SmartRelayEngine(
                 isBridgeActive = bridgeActive,
                 activeGatewayName = activeGateway,
                 activeRoutingRule = ruleText,
-                readinessIssues = issues
+                readinessIssues = issues,
+                autoStatusLabel = computeAutoStatus(),
+                isGroupAdmin = currentSettings.isGroupAdmin
             )
         }
     }

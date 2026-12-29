@@ -117,4 +117,115 @@ class RelayCoreUnitTest {
         assertEquals(com.example.core.PacketType.PHOTO, com.example.core.PacketType.fromWire("photo"))
         assertEquals(com.example.core.PacketType.CALL_PING, com.example.core.PacketType.fromWire("call_ping"))
     }
+
+    @Test
+    fun radioModesAndHalfDuplexFloorLockWork() {
+        val idle = com.example.core.RadioSnapshot()
+        assertEquals(false, idle.isChannelBusyByOther)
+
+        val busy = idle.copy(activeSpeakerId = "peer-1", activeSpeakerName = "Karim")
+        assertEquals(true, busy.isChannelBusyByOther)
+
+        assertEquals(2, com.example.core.TalkMode.entries.size)
+        assertEquals(2, com.example.core.MeshRadioMode.entries.size)
+    }
+
+    @Test
+    fun lanPacketFramerHandlesBeaconsAndOutOfOrderPhotoReassembly() {
+        val beaconBytes = com.example.network.LanPacketFramer.encodeBeacon(
+            nodeId = "node-1",
+            displayName = "Ali|Team",
+            channelHash = "abc123",
+            isHost = true
+        )
+        assertTrue(com.example.network.LanPacketFramer.isBeaconPacket(beaconBytes))
+        val decoded = com.example.network.LanPacketFramer.decodeBeacon(beaconBytes)
+        assertNotNull(decoded)
+        assertEquals("node-1", decoded?.nodeId)
+        assertEquals("Ali Team", decoded?.displayName)
+        assertEquals("abc123", decoded?.channelHash)
+        assertEquals(true, decoded?.isHost)
+
+        val reassembler = com.example.network.LanPacketFramer.Reassembler()
+
+        // Single-chunk fast path
+        val smallPayload = "live voice packet".toByteArray()
+        val smallFrames = com.example.network.LanPacketFramer.split(1, smallPayload)
+        assertEquals(1, smallFrames.size)
+        assertArrayEquals(smallPayload, reassembler.offer("192.168.43.2", smallFrames[0]))
+
+        // Large 36 KB photo split, reassembled out-of-order with duplicate chunk
+        val largePayload = ByteArray(36_000) { (it * 31 % 251).toByte() }
+        val frames = com.example.network.LanPacketFramer.split(42, largePayload)
+        assertTrue(frames.size > 30)
+
+        var assembled: ByteArray? = null
+        // Feed reversed order + one duplicate
+        for (i in frames.indices.reversed()) {
+            val res = reassembler.offer("192.168.43.5", frames[i])
+            if (i > 0) {
+                assertNull(res)
+                // Duplicate feed must not corrupt progress
+                assertNull(reassembler.offer("192.168.43.5", frames[i]))
+            } else {
+                assembled = res
+            }
+        }
+        assertNotNull(assembled)
+        assertArrayEquals(largePayload, assembled)
+
+        // Corrupt packet ignored
+        assertNull(reassembler.offer("192.168.43.5", byteArrayOf(0, 1, 2, 3)))
+    }
+
+    @Test
+    fun lanSignalQualityLabelsClassifyDbmRanges() {
+        assertEquals("Excellent", com.example.network.LocalLanMeshTransport.signalLabel(-48))
+        assertEquals("Strong", com.example.network.LocalLanMeshTransport.signalLabel(-62))
+        assertEquals("Good", com.example.network.LocalLanMeshTransport.signalLabel(-74))
+        assertEquals("Fair", com.example.network.LocalLanMeshTransport.signalLabel(-82))
+        assertEquals("Weak / Edge", com.example.network.LocalLanMeshTransport.signalLabel(-90))
+    }
+
+    @Test
+    fun adminProtocolAndOverrideRulesWork() {
+        val hashA = com.example.core.VoiceCrypto.adminPinHash("team-1", "1234")
+        val hashB = com.example.core.VoiceCrypto.adminPinHash("TEAM-1", "1234")
+        val wrong = com.example.core.VoiceCrypto.adminPinHash("TEAM-1", "9999")
+        assertEquals(hashA, hashB)
+        assertTrue(hashA != wrong)
+
+        assertEquals(com.example.core.PacketType.ADMIN_CMD, com.example.core.PacketType.fromWire("admin_cmd"))
+        assertEquals(com.example.core.AdminAction.MUTE_ALL, com.example.core.AdminAction.fromWire("mute_all"))
+        assertEquals(com.example.core.AdminAction.UNMUTE_USER, com.example.core.AdminAction.fromWire("unmute_user"))
+
+        val memberMuted = com.example.core.RadioSnapshot(isGroupAdmin = false, isChannelMutedByAdmin = true)
+        assertEquals(true, memberMuted.isTxBlockedByAdmin)
+
+        val adminMutedExempt = com.example.core.RadioSnapshot(isGroupAdmin = true, isChannelMutedByAdmin = true)
+        assertEquals(false, adminMutedExempt.isTxBlockedByAdmin)
+    }
+
+    @Test
+    fun gpsTelemetryHelpersWork() {
+        val northBearing = com.example.core.GeoUtils.bearingDegrees(23.8100, 90.4100, 23.8110, 90.4100)
+        assertEquals("N", com.example.core.GeoUtils.cardinalDirection(northBearing))
+
+        val eastBearing = com.example.core.GeoUtils.bearingDegrees(23.8100, 90.4100, 23.8100, 90.4110)
+        assertEquals("E", com.example.core.GeoUtils.cardinalDirection(eastBearing))
+
+        val southBearing = com.example.core.GeoUtils.bearingDegrees(23.8110, 90.4100, 23.8100, 90.4100)
+        assertEquals("S", com.example.core.GeoUtils.cardinalDirection(southBearing))
+
+        assertEquals("0.0 km/h", com.example.core.GeoUtils.formatSpeedKmh(null))
+        assertEquals("0.0 km/h", com.example.core.GeoUtils.formatSpeedKmh(0.1f))
+        assertEquals("18.0 km/h", com.example.core.GeoUtils.formatSpeedKmh(5.0f))
+
+        assertEquals("Strong", com.example.core.GeoUtils.gpsQualityLabel(4f, 10))
+        assertEquals("Good", com.example.core.GeoUtils.gpsQualityLabel(12f, 5))
+        assertEquals("Fair", com.example.core.GeoUtils.gpsQualityLabel(28f, 3))
+        assertEquals("Weak", com.example.core.GeoUtils.gpsQualityLabel(80f, 1))
+        assertEquals(2, com.example.core.GpsMode.entries.size)
+        assertEquals("23.81030, 90.41250", com.example.core.GeoUtils.formatCoordinates(23.8103, 90.4125))
+    }
 }

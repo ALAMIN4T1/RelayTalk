@@ -85,6 +85,7 @@ fun TeamScreen(
     onLocatePeer: (PeerInfo) -> Unit,
     onOpenPrivateTalk: (PeerInfo) -> Unit,
     onOpenPrivateChat: (PeerInfo) -> Unit,
+    onAdminToggleMutePeer: (PeerInfo) -> Unit,
     onEditMyProfile: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -223,7 +224,7 @@ fun TeamScreen(
                         )
                         val roleText = settings.role.ifBlank { "Tap to add your role & phone" }
                         Text(
-                            text = "$roleText · ${settings.statusNote}",
+                            text = "$roleText · ${snapshot.autoStatusLabel}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -320,6 +321,26 @@ fun TeamScreen(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
+                                        if (peer.isAdmin) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(colors.gatewaySoft)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            ) {
+                                                Text("ADMIN", style = MaterialTheme.typography.labelSmall, color = colors.gateway)
+                                            }
+                                        }
+                                        if (peer.nodeId in snapshot.mutedNodeIds) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(colors.faultSoft)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            ) {
+                                                Text("MUTED", style = MaterialTheme.typography.labelSmall, color = colors.fault)
+                                            }
+                                        }
                                         ConnectionBadgePill(peer.connectionBadge)
                                     }
                                     val desc = buildString {
@@ -416,7 +437,7 @@ fun TeamScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                ProfileDetailRow("Status", peer.statusNote.ifBlank { "Available" })
+                ProfileDetailRow("Automatic Status", peer.statusNote.ifBlank { "Online" })
                 ProfileDetailRow("Last Seen", formatRelativeAge(peer.lastSeenMs))
                 ProfileDetailRow(
                     "Connection Path",
@@ -478,6 +499,22 @@ fun TeamScreen(
                         Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Chat / Photo", maxLines = 1)
+                    }
+                }
+
+                // Group Admin Moderation Control
+                if (snapshot.isGroupAdmin && !peer.isAdmin) {
+                    val isMuted = peer.nodeId in snapshot.mutedNodeIds
+                    OutlinedButton(
+                        onClick = {
+                            onAdminToggleMutePeer(peer)
+                            selectedPeer = null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sheet_admin_mute_button")
+                    ) {
+                        Text(if (isMuted) "Unmute ${peer.displayName}" else "Admin Mute ${peer.displayName}")
                     }
                 }
 

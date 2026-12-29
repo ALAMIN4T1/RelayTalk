@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -76,11 +77,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.IncomingCallAlert
 import com.example.core.PeerInfo
 import com.example.core.ReadinessAction
 import com.example.core.ReadinessIssue
+import com.example.ui.components.GlobalFloatingPttOverlay
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.MapScreen
 import com.example.ui.screens.PrivateTalkScreen
@@ -134,8 +139,22 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
     val lastCrash by viewModel.lastCrash.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val needsMicPrompt by viewModel.needsMicPermissionPrompt.collectAsStateWithLifecycle()
+    val allMandatoryPermissionsGranted by viewModel.allMandatoryPermissionsGranted.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onPermissionsResult()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -200,6 +219,22 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
             lastSeenMs = System.currentTimeMillis(),
             isOnline = true
         )
+    }
+
+    if (!allMandatoryPermissionsGranted) {
+        MandatoryPermissionsGate(
+            onGrantPermissions = { permissionLauncher.launch(viewModel.requiredPermissions()) },
+            onOpenAppSettings = {
+                runCatching {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null)
+                    )
+                    context.startActivity(intent)
+                }
+            }
+        )
+        return
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -283,6 +318,11 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                             isRecording = isRecording,
                             isVolumePttHeld = isVolumePttHeld,
                             volumePttEnabled = settings.volumePttEnabled,
+                            talkMode = settings.talkMode,
+                            isInExternalCall = snapshot.isInExternalCall,
+                            channelBusyByName = if (snapshot.isChannelBusyByOther && !isRecording) {
+                                snapshot.activeSpeakerName.ifBlank { "Teammate" }
+                            } else "",
                             recordingElapsedMs = recordingElapsedMs,
                             liveAmplitude = liveAmplitude,
                             isPlaying = isPlaying,
@@ -292,7 +332,8 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                             onBack = viewModel::closePrivateTalk,
                             onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
                             onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
-                            onPttCancel = viewModel::onPttCancel,
+                            onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
+                            onSelectTalkMode = viewModel::setTalkMode,
                             onRingPeer = { viewModel.ringPeer(activePrivatePeer) },
                             onOpenChat = { viewModel.openPrivateChat(activePrivatePeer) },
                             onLocatePeer = { viewModel.locateMemberOnMap(activePrivatePeer) },
@@ -323,7 +364,8 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                                     lastCrash = lastCrash,
                                     onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
                                     onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
-                                    onPttCancel = viewModel::onPttCancel,
+                                    onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
+                                    onSelectTalkMode = viewModel::setTalkMode,
                                     onReplayClip = viewModel::replayClip,
                                     onStopPlayback = viewModel::stopPlayback,
                                     onBoostVolume = viewModel::boostVolume,
@@ -347,6 +389,13 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                                     onOpenPrivateTalk = viewModel::openPrivateTalk,
                                     onOpenPrivateChat = viewModel::openPrivateChat,
                                     onRefresh = viewModel::refreshRadios,
+                                    onRequestFreshFix = viewModel::requestFreshGpsFix,
+                                    onToggleGpsMode = viewModel::setGpsMode,
+                                    onShareMyGpsPin = { viewModel.shareMyGpsPin() },
+                                    onClearTrail = viewModel::clearGpsTrail,
+                                    onCopyCoords = { coords ->
+                                        viewModel.copyToClipboard("RelayTalk GPS", coords, "Coordinates copied")
+                                    },
                                     onRequestPermissions = { permissionLauncher.launch(viewModel.requiredPermissions()) }
                                 )
 
@@ -356,6 +405,7 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                                     onLocatePeer = viewModel::locateMemberOnMap,
                                     onOpenPrivateTalk = viewModel::openPrivateTalk,
                                     onOpenPrivateChat = viewModel::openPrivateChat,
+                                    onAdminToggleMutePeer = viewModel::adminToggleMutePeer,
                                     onEditMyProfile = { viewModel.selectTab(AppTab.SETUP) }
                                 )
 
@@ -396,6 +446,8 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
 
                                 AppTab.SETUP -> SetupScreen(
                                     settings = settings,
+                                    snapshot = snapshot,
+                                    autoStatusLabel = snapshot.autoStatusLabel,
                                     onSaveProfile = viewModel::saveProfile,
                                     onPickProfilePhoto = viewModel::updateProfilePhoto,
                                     onClearProfilePhoto = viewModel::clearProfilePhoto,
@@ -407,12 +459,33 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                                     onApplyInviteCode = viewModel::applyInviteCode,
                                     onToggleInternet = viewModel::setInternetEnabled,
                                     onToggleMesh = viewModel::setMeshEnabled,
+                                    onToggleLan = viewModel::setLanEnabled,
+                                    onOpenHotspotSettings = {
+                                        runCatching {
+                                            val intent = Intent(Intent.ACTION_MAIN).apply {
+                                                setClassName("com.android.settings", "com.android.settings.TetherSettings")
+                                            }
+                                            context.startActivity(intent)
+                                        }.onFailure {
+                                            runCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                                        }
+                                    },
+                                    onOpenWifiSettings = {
+                                        runCatching { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                                    },
                                     onToggleShareLocation = viewModel::setShareLocation,
                                     onToggleVolumePtt = viewModel::setVolumePttEnabled,
                                     onToggleRogerBeep = viewModel::setRogerBeep,
                                     onToggleKeepScreenOn = viewModel::setKeepScreenOn,
                                     onTogglePocketRelay = viewModel::setPocketRelayMode,
                                     onToggleAutoPlay = viewModel::setAutoPlayIncoming,
+                                    onSelectTalkMode = viewModel::setTalkMode,
+                                    onSelectMeshRadioMode = viewModel::setMeshRadioMode,
+                                    onUnlockAdmin = viewModel::unlockAdmin,
+                                    onLockAdmin = viewModel::lockAdmin,
+                                    onUpdateAdminPin = viewModel::updateAdminPin,
+                                    onAdminToggleMuteAll = viewModel::adminToggleMuteAll,
+                                    onAdminReleaseFloor = viewModel::adminReleaseFloor,
                                     onSelectTheme = viewModel::setThemeMode
                                 )
                             }
@@ -437,6 +510,22 @@ fun RelayTalkRoot(viewModel: MainViewModel) {
                             )
                         }
                     }
+
+                    // Persistent Global Floating Action Button — stays visible across every tab & screen
+                    GlobalFloatingPttOverlay(
+                        snapshot = snapshot,
+                        activeTab = activeTab,
+                        isRecording = isRecording,
+                        liveAmplitude = liveAmplitude,
+                        talkMode = settings.talkMode,
+                        inPrivateCall = inPrivateCall,
+                        onPttStart = { viewModel.onPttPressStart(viaVolumeButton = false) },
+                        onPttRelease = { viewModel.onPttRelease(viaVolumeButton = false) },
+                        onToggleLatch = { viewModel.onRemoteToggleTalk(viaVolumeButton = false) },
+                        onShareGpsPin = { viewModel.shareMyGpsPin() },
+                        onOpenMap = { viewModel.selectTab(AppTab.MAP) },
+                        onOpenRadio = { viewModel.selectTab(AppTab.RADIO) }
+                    )
                 }
             }
         }
@@ -511,6 +600,88 @@ private fun IncomingCallBanner(
                 modifier = Modifier.testTag("incoming_call_dismiss_button")
             ) {
                 Icon(Icons.Rounded.Close, contentDescription = "Dismiss call")
+            }
+        }
+    }
+}
+
+@Composable
+private fun MandatoryPermissionsGate(
+    onGrantPermissions: () -> Unit,
+    onOpenAppSettings: () -> Unit
+) {
+    val colors = RadioTheme.colors
+    Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
+        containerColor = MaterialTheme.colorScheme.background
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = MaterialTheme.shapes.large,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("mandatory_permissions_gate")
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(colors.bridgeSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = colors.bridge,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                    Text(
+                        text = "Required Permissions Needed",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "RelayTalk requires Microphone, Location, and Nearby Bluetooth / Wi-Fi permissions to work as a live walkie-talkie and relay team audio. Please allow all permissions to continue.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onGrantPermissions,
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.bridge),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gate_grant_permissions_button")
+                    ) {
+                        Text("Allow All Permissions")
+                    }
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = onOpenAppSettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gate_open_settings_button")
+                    ) {
+                        Text("Open App Settings")
+                    }
+                    Text(
+                        text = "Note: Android security lets you change permissions in Settings anytime, so RelayTalk will pause here until required access is restored.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

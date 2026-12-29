@@ -20,6 +20,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Bluetooth (Android 11 and lower) -->
     <uses-permission
@@ -92,6 +93,49 @@
             android:name=".service.WalkieForegroundService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback" />
+
+        <receiver
+            android:name=".service.BootRestartReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".widget.RelayRadioWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_radio_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_radio_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.RelayQuickPttWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_ptt_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_ptt_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.RelayWidgetActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.example.widget.ACTION_TOGGLE_TALK" />
+                <action android:name="com.example.widget.ACTION_REFRESH_GPS" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

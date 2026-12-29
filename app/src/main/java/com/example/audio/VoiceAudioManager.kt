@@ -114,6 +114,9 @@ class VoiceAudioManager(
     private val _lowVolumeWarning = MutableStateFlow(false)
     val lowVolumeWarning: StateFlow<Boolean> = _lowVolumeWarning.asStateFlow()
 
+    private val _isInExternalCall = MutableStateFlow(false)
+    val isInExternalCall: StateFlow<Boolean> = _isInExternalCall.asStateFlow()
+
     private var recordJob: Job? = null
     private var activeRecorder: AudioRecord? = null
     private var activeTrack: AudioTrack? = null
@@ -128,6 +131,7 @@ class VoiceAudioManager(
     private var playbackWakeLock: PowerManager.WakeLock? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioFocusHeld = false
+    private var modeChangedListener: Any? = null
 
     @Volatile
     private var cancelRequested = false
@@ -140,6 +144,13 @@ class VoiceAudioManager(
 
     init {
         refreshVolumeState()
+        registerCallStateMonitor()
+        scope.launch {
+            while (isActive) {
+                refreshExternalCallState()
+                delay(1_200L)
+            }
+        }
         scope.launch {
             for (req in playbackQueue) {
                 playClipInternal(req)
@@ -150,6 +161,49 @@ class VoiceAudioManager(
                 handleLiveChunkInternal(chunk)
             }
         }
+    }
+
+    private fun registerCallStateMonitor() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val listener = AudioManager.OnModeChangedListener { mode ->
+                    updateCallStateFromMode(mode)
+                }
+                modeChangedListener = listener
+                audioManager.addOnModeChangedListener(context.mainExecutor, listener)
+            } catch (_: Exception) {
+            }
+        }
+        refreshExternalCallState()
+    }
+
+    fun checkExternalCallActive(): Boolean {
+        return refreshExternalCallState()
+    }
+
+    private fun refreshExternalCallState(): Boolean {
+        val mode = try {
+            audioManager.mode
+        } catch (_: Exception) {
+            AudioManager.MODE_NORMAL
+        }
+        return updateCallStateFromMode(mode)
+    }
+
+    private fun updateCallStateFromMode(mode: Int): Boolean {
+        val busyInCall = mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+        val prev = _isInExternalCall.value
+        _isInExternalCall.value = busyInCall
+        if (busyInCall && !prev) {
+            logger.log(LogCategory.AUDIO, "Phone or WhatsApp call detected — RelayTalk audio muted.")
+            stopPlayback()
+            if (_isRecording.value) cancelRecording()
+        } else if (!busyInCall && prev) {
+            logger.log(LogCategory.AUDIO, "Call ended — RelayTalk live audio restored.")
+        }
+        return busyInCall
     }
 
     fun setRogerBeepEnabled(enabled: Boolean) {
@@ -190,6 +244,10 @@ class VoiceAudioManager(
         onError: (String) -> Unit
     ): Boolean {
         if (_isRecording.value) return false
+        if (refreshExternalCallState()) {
+            onError("Paused while you are on a phone or WhatsApp call.")
+            return false
+        }
         if (!hasMicPermission()) {
             onError("Microphone permission is required to talk.")
             return false
@@ -437,12 +495,14 @@ class VoiceAudioManager(
      * or the app is in the background.
      */
     fun enqueueLiveChunk(request: LiveChunkPlaybackRequest) {
+        if (refreshExternalCallState()) return
         refreshVolumeState()
         acquirePlaybackWakeLock()
         liveChunkQueue.trySend(request)
     }
 
     fun enqueuePlayback(request: PlaybackRequest) {
+        if (refreshExternalCallState()) return
         refreshVolumeState()
         acquirePlaybackWakeLock()
         playbackQueue.trySend(request)
@@ -695,6 +755,14 @@ class VoiceAudioManager(
     private fun requestAudioFocus() {
         if (audioFocusHeld) return
         try {
+            val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                ) {
+                    // Another call or VoIP app took audio focus — mute cleanly immediately
+                    stopPlayback()
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(
@@ -704,14 +772,14 @@ class VoiceAudioManager(
                             .build()
                     )
                     .setAcceptsDelayedFocusGain(false)
-                    .setOnAudioFocusChangeListener { }
+                    .setOnAudioFocusChangeListener(focusListener)
                     .build()
                 audioFocusRequest = req
                 audioFocusHeld = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             } else {
                 @Suppress("DEPRECATION")
                 val res = audioManager.requestAudioFocus(
-                    null,
+                    focusListener,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
                 )
@@ -822,6 +890,7 @@ class VoiceAudioManager(
     }
 
     fun playMessageAlertChime() {
+        if (refreshExternalCallState()) return
         scope.launch {
             acquirePlaybackWakeLock()
             vibratePulse(45L)
@@ -833,6 +902,7 @@ class VoiceAudioManager(
     }
 
     fun playIncomingRingTone() {
+        if (refreshExternalCallState()) return
         scope.launch {
             acquirePlaybackWakeLock()
             requestAudioFocus()
@@ -851,7 +921,26 @@ class VoiceAudioManager(
         }
     }
 
+    fun playChannelBusyTone() {
+        if (refreshExternalCallState()) return
+        scope.launch {
+            vibratePulse(65L)
+            playTone(freqHz = 360.0, durationMs = 75, gain = 0.18f)
+            delay(35)
+            playTone(freqHz = 290.0, durationMs = 95, gain = 0.18f)
+        }
+    }
+
     fun release() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (modeChangedListener as? AudioManager.OnModeChangedListener)?.let {
+                try {
+                    audioManager.removeOnModeChangedListener(it)
+                } catch (_: Exception) {
+                }
+            }
+            modeChangedListener = null
+        }
         cancelRecording()
         stopPlayback()
         playbackQueue.close()

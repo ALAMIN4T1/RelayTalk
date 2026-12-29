@@ -115,4 +115,12 @@ object VoiceCrypto {
             .digest(input.toByteArray(StandardCharsets.UTF_8))
         return digest.take(4).joinToString("") { "%02x".format(it) }
     }
+
+    fun adminPinHash(channelCode: String, pin: String): String {
+        val cleanChannel = normalizeChannel(channelCode)
+        val cleanPin = pin.trim().ifBlank { "1234" }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("relaytalk:admin:$cleanChannel:$cleanPin".toByteArray(StandardCharsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
 }

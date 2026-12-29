@@ -28,4 +28,10 @@
     <string name="status_internet_on">Internet ON</string>
     <string name="status_internet_connecting">Connecting…</string>
     <string name="status_internet_off">Internet OFF</string>
+    <string name="widget_radio_label">RelayTalk Live Radio</string>
+    <string name="widget_radio_desc">Live channel status, GPS telemetry, quick PTT, and shortcuts to Map, Team, and Chat.</string>
+    <string name="widget_ptt_label">RelayTalk Quick PTT</string>
+    <string name="widget_ptt_desc">Compact one-tap Push-to-Talk button for your home screen.</string>
+    <string name="cd_widget_ptt">Toggle live push to talk</string>
+    <string name="cd_widget_gps_refresh">Refresh GPS fix and share with team</string>
 </resources>

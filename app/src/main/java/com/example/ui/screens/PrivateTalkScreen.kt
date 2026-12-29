@@ -14,7 +14,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -53,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -74,6 +78,7 @@ import com.example.audio.VoiceAudioManager
 import com.example.core.GeoUtils
 import com.example.core.LocationFix
 import com.example.core.PeerInfo
+import com.example.core.TalkMode
 import com.example.data.VoiceClipEntity
 import com.example.ui.components.ConnectionBadgePill
 import com.example.ui.components.MiniWaveform
@@ -91,6 +96,9 @@ fun PrivateTalkScreen(
     isRecording: Boolean,
     isVolumePttHeld: Boolean,
     volumePttEnabled: Boolean,
+    talkMode: TalkMode,
+    isInExternalCall: Boolean,
+    channelBusyByName: String,
     recordingElapsedMs: Long,
     liveAmplitude: Float,
     isPlaying: Boolean,
@@ -100,7 +108,8 @@ fun PrivateTalkScreen(
     onBack: () -> Unit,
     onPttStart: () -> Unit,
     onPttRelease: () -> Unit,
-    onPttCancel: () -> Unit,
+    onToggleLatch: () -> Unit,
+    onSelectTalkMode: (TalkMode) -> Unit,
     onRingPeer: () -> Unit,
     onOpenChat: () -> Unit,
     onLocatePeer: () -> Unit,
@@ -132,6 +141,13 @@ fun PrivateTalkScreen(
         label = "private_radar_alpha"
     )
 
+    val isLatch = talkMode == TalkMode.LATCH
+    val isBusyLocked = channelBusyByName.isNotBlank() && !isRecording
+    val currentTalkMode by rememberUpdatedState(talkMode)
+    val currentOnStart by rememberUpdatedState(onPttStart)
+    val currentOnRelease by rememberUpdatedState(onPttRelease)
+    val currentOnToggleLatch by rememberUpdatedState(onToggleLatch)
+
     val buttonScale by animateFloatAsState(
         targetValue = if (isRecording) 0.94f else 1f,
         animationSpec = spring(dampingRatio = 0.65f, stiffness = 420f),
@@ -139,13 +155,16 @@ fun PrivateTalkScreen(
     )
     val fillColor by animateColorAsState(
         targetValue = when {
+            isInExternalCall -> MaterialTheme.colorScheme.surfaceVariant
             isRecording -> colors.transmit
+            isBusyLocked -> colors.gateway
             isPlaying -> colors.mesh
             else -> colors.bridge
         },
         animationSpec = tween(180),
         label = "private_fill"
     )
+    val buttonContentTint = if (isInExternalCall) MaterialTheme.colorScheme.onSurfaceVariant else Color.White
     val progress = (recordingElapsedMs.toFloat() / VoiceAudioManager.MAX_DURATION_MS.toFloat()).coerceIn(0f, 1f)
 
     val distText = if (myLocation != null && peer.hasLocation) {
@@ -317,23 +336,55 @@ fun PrivateTalkScreen(
                 }
             }
 
-            if (volumePttEnabled) {
-                Box(
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (isLatch) colors.bridgeSoft else MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(100.dp),
+                    border = BorderStroke(1.dp, if (isLatch) colors.bridge else MaterialTheme.colorScheme.outline),
                     modifier = Modifier
                         .clip(RoundedCornerShape(100.dp))
-                        .background(if (isVolumePttHeld) colors.transmitSoft else MaterialTheme.colorScheme.surface)
-                        .border(
-                            1.dp,
-                            if (isVolumePttHeld) colors.transmit else MaterialTheme.colorScheme.outline,
-                            RoundedCornerShape(100.dp)
-                        )
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clickable { onSelectTalkMode(if (isLatch) TalkMode.HOLD else TalkMode.LATCH) }
+                        .testTag("private_talk_mode_toggle")
                 ) {
-                    Text(
-                        text = if (isVolumePttHeld) "VOL KEY PRIVATE TX" else "HOLD VOL UP/DOWN TO TALK PRIVATELY",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isVolumePttHeld) colors.transmit else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isLatch) Icons.Rounded.TouchApp else Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = if (isLatch) colors.bridge else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (isLatch) "TAP LATCH MODE" else "HOLD MODE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isLatch) colors.bridge else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (volumePttEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .background(if (isVolumePttHeld) colors.transmitSoft else MaterialTheme.colorScheme.surface)
+                            .border(
+                                1.dp,
+                                if (isVolumePttHeld) colors.transmit else MaterialTheme.colorScheme.outline,
+                                RoundedCornerShape(100.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (isVolumePttHeld) "VOL TX" else if (isLatch) "VOL / REMOTE TAP" else "VOL HOLD",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isVolumePttHeld) colors.transmit else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
@@ -345,8 +396,12 @@ fun PrivateTalkScreen(
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val center = Offset(size.width / 2f, size.height / 2f)
                     val baseR = size.minDimension * 0.37f
-                    if (isRecording || isPlaying) {
-                        val accent = if (isRecording) colors.transmit else colors.mesh
+                    if (!isInExternalCall && (isRecording || isPlaying || isBusyLocked)) {
+                        val accent = when {
+                            isRecording -> colors.transmit
+                            isBusyLocked -> colors.gateway
+                            else -> colors.mesh
+                        }
                         val boost = if (isRecording) liveAmplitude * 20.dp.toPx() else 8.dp.toPx()
                         drawCircle(accent.copy(alpha = 0.16f), baseR + 12.dp.toPx() + boost, center)
                         drawCircle(accent.copy(alpha = radarAlpha), baseR * radarScale, center, style = Stroke(2.5.dp.toPx()))
@@ -372,13 +427,25 @@ fun PrivateTalkScreen(
                         .scale(buttonScale)
                         .testTag("private_ptt_hold_button")
                         .pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = {
-                                    onPttStart()
-                                    val released = tryAwaitRelease()
-                                    if (released) onPttRelease() else onPttCancel()
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                if (currentTalkMode == TalkMode.LATCH) {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val tracked = event.changes.firstOrNull { it.id == down.id }
+                                        if (tracked == null || !tracked.pressed) break
+                                    }
+                                    currentOnToggleLatch()
+                                } else {
+                                    currentOnStart()
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val tracked = event.changes.firstOrNull { it.id == down.id }
+                                        if (tracked == null || !tracked.pressed) break
+                                    }
+                                    currentOnRelease()
                                 }
-                            )
+                            }
                         },
                     shape = CircleShape,
                     color = fillColor,
@@ -391,29 +458,48 @@ fun PrivateTalkScreen(
                         ) {
                             Icon(
                                 imageVector = when {
+                                    isInExternalCall -> Icons.Rounded.Call
                                     isRecording -> Icons.Rounded.GraphicEq
+                                    isBusyLocked -> Icons.Rounded.Lock
                                     isPlaying -> Icons.AutoMirrored.Rounded.VolumeUp
+                                    isLatch -> Icons.Rounded.TouchApp
                                     else -> Icons.Rounded.Mic
                                 },
                                 contentDescription = "Private talk button",
-                                tint = Color.White,
+                                tint = buttonContentTint,
                                 modifier = Modifier.size(38.dp)
                             )
                             Text(
                                 text = when {
+                                    isInExternalCall -> "MUTED\nIN CALL"
+                                    isRecording && isLatch -> "TAP STOP\n${recordingElapsedMs / 1000L}.${(recordingElapsedMs % 1000L) / 100L}s"
                                     isRecording -> "LIVE\n${recordingElapsedMs / 1000L}.${(recordingElapsedMs % 1000L) / 100L}s"
+                                    isBusyLocked -> "WAIT\nBUSY"
                                     isLiveReceiving -> "LIVE\nHEARING"
                                     isPlaying -> "PLAYING"
+                                    isLatch -> "TAP TO\nTALK"
                                     else -> "HOLD TO\nTALK"
                                 },
                                 style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, lineHeight = 16.sp),
-                                color = Color.White,
+                                color = buttonContentTint,
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center
                             )
                         }
                     }
                 }
+            }
+            if (isInExternalCall || isBusyLocked) {
+                Text(
+                    text = if (isInExternalCall) {
+                        "Muted while phone or WhatsApp call is active"
+                    } else {
+                        "Channel locked — $channelBusyByName is speaking"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isInExternalCall) colors.fault else colors.gateway,
+                    textAlign = TextAlign.Center
+                )
             }
 
             // Recent Private Voice Clips

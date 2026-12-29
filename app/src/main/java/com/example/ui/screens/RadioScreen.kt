@@ -15,7 +15,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,12 +34,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VolumeDown
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,11 +77,14 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.audio.VoiceAudioManager
 import com.example.core.InternetState
+import com.example.core.LanState
 import com.example.core.MeshState
 import com.example.core.RadioSnapshot
 import com.example.core.ReadinessIssue
+import com.example.core.TalkMode
 import com.example.data.AppSettings
 import com.example.data.VoiceClipEntity
+import com.example.network.LocalLanMeshTransport
 import com.example.ui.components.CrashAlertBanner
 import com.example.ui.components.LiveBridgeRibbon
 import com.example.ui.components.MiniWaveform
@@ -105,7 +115,8 @@ fun RadioScreen(
     lastCrash: String?,
     onPttStart: () -> Unit,
     onPttRelease: () -> Unit,
-    onPttCancel: () -> Unit,
+    onToggleLatch: () -> Unit,
+    onSelectTalkMode: (TalkMode) -> Unit,
     onReplayClip: (VoiceClipEntity) -> Unit,
     onStopPlayback: () -> Unit,
     onBoostVolume: () -> Unit,
@@ -165,10 +176,24 @@ fun RadioScreen(
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = "E2E · 7 HOPS",
+                                text = "EQUAL MESH · 7 HOPS",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.mesh
                             )
+                        }
+                        if (snapshot.isGroupAdmin) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(colors.gatewaySoft)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "ADMIN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.gateway
+                                )
+                            }
                         }
                     }
                 }
@@ -279,6 +304,76 @@ fun RadioScreen(
                 )
             }
 
+            // High-Range Offline Hotspot / Wi-Fi LAN Strip
+            if (settings.lanEnabled) {
+                val lanConnected = snapshot.lanState == LanState.CONNECTED
+                val lanListening = snapshot.lanState == LanState.LISTENING
+                val lanAccent = when {
+                    lanConnected -> colors.mesh
+                    lanListening -> colors.bridge
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val lanBg = when {
+                    lanConnected -> colors.meshSoft
+                    lanListening -> colors.bridgeSoft.copy(alpha = 0.65f)
+                    else -> MaterialTheme.colorScheme.surface
+                }
+                val sigQuality = LocalLanMeshTransport.signalLabel(snapshot.lanRssiDbm)
+                val lanText = when {
+                    lanConnected && snapshot.lanIsHotspotHost ->
+                        "Hotspot Host · ${snapshot.lanPeerCount} phone${if (snapshot.lanPeerCount == 1) "" else "s"} linked (Wi-Fi LAN)"
+                    lanConnected && snapshot.lanRssiDbm < 0 ->
+                        "Wi-Fi LAN · ${snapshot.lanPeerCount} phone${if (snapshot.lanPeerCount == 1) "" else "s"} · ${snapshot.lanRssiDbm} dBm ($sigQuality)"
+                    lanConnected ->
+                        "Wi-Fi LAN · ${snapshot.lanPeerCount} phone${if (snapshot.lanPeerCount == 1) "" else "s"} linked"
+                    lanListening && snapshot.lanIsHotspotHost ->
+                        "Hotspot Host ready (${snapshot.lanMyIp}) · Waiting for phones"
+                    lanListening && snapshot.lanRssiDbm < 0 ->
+                        "Wi-Fi LAN ready · ${snapshot.lanRssiDbm} dBm ($sigQuality)"
+                    lanListening ->
+                        "Wi-Fi LAN ready · Scanning ${snapshot.lanMyIp}"
+                    else ->
+                        "Equal Peer Mesh active · Auto Wi-Fi LAN ready (no hotspot needed)"
+                }
+                Surface(
+                    color = lanBg,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (lanConnected || lanListening) lanAccent.copy(alpha = 0.35f)
+                        else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenProfile)
+                        .testTag("radio_lan_status_strip")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (snapshot.lanIsHotspotHost) Icons.Rounded.WifiTethering else Icons.Rounded.Wifi,
+                            contentDescription = null,
+                            tint = lanAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = lanText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (lanConnected || lanListening) lanAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
             // Crash Alert if previous launch crashed
             AnimatedVisibility(visible = lastCrash != null) {
                 if (lastCrash != null) {
@@ -302,6 +397,65 @@ fun RadioScreen(
             AnimatedVisibility(visible = topIssue != null) {
                 if (topIssue != null) {
                     ReadinessIssueCard(issue = topIssue, onAction = { onReadinessAction(topIssue) })
+                }
+            }
+
+            // External Call Auto-Mute Banner (Cellular / WhatsApp / VoIP)
+            AnimatedVisibility(visible = snapshot.isInExternalCall) {
+                Surface(
+                    color = colors.faultSoft,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, colors.fault.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("in_call_muted_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Call, contentDescription = null, tint = colors.fault, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Phone or WhatsApp call active — RelayTalk audio is muted until your call ends.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fault
+                        )
+                    }
+                }
+            }
+
+            // Admin Mute / Priority Banner
+            AnimatedVisibility(visible = snapshot.isTxBlockedByAdmin || snapshot.activeSpeakerIsAdmin) {
+                Surface(
+                    color = colors.gatewaySoft,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, colors.gateway.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_status_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = colors.gateway, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = when {
+                                snapshot.isChannelMutedByAdmin -> "Channel quieted by Group Admin — listening only"
+                                snapshot.isMutedByAdmin -> "Your mic is muted by Group Admin"
+                                snapshot.activeSpeakerIsAdmin -> "Admin priority live: ${snapshot.activeSpeakerName}"
+                                else -> snapshot.adminNotice
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.gateway
+                        )
+                    }
                 }
             }
 
@@ -403,18 +557,95 @@ fun RadioScreen(
                 }
             }
 
+            // Automatic Status + Talk Mode Controls Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Automatic read-only availability status pill
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(100.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(100.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("auto_status_pill"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    snapshot.isInExternalCall -> colors.fault
+                                    isRecording -> colors.transmit
+                                    snapshot.totalOnlinePeers > 0 || snapshot.internetState == InternetState.ONLINE -> colors.mesh
+                                    else -> colors.gateway
+                                }
+                            )
+                    )
+                    Text(
+                        text = snapshot.autoStatusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                // Quick Hold vs Tap-Latch Mode Toggle
+                val isLatch = settings.talkMode == TalkMode.LATCH
+                Surface(
+                    color = if (isLatch) colors.bridgeSoft else MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(100.dp),
+                    border = BorderStroke(1.dp, if (isLatch) colors.bridge else MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(100.dp))
+                        .clickable {
+                            onSelectTalkMode(if (isLatch) TalkMode.HOLD else TalkMode.LATCH)
+                        }
+                        .testTag("talk_mode_toggle_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isLatch) Icons.Rounded.TouchApp else Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = if (isLatch) colors.bridge else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (isLatch) "TAP LATCH" else "HOLD MODE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isLatch) colors.bridge else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             // Clean Hero Push-to-Talk Dial
             PushToTalkDial(
+                talkMode = settings.talkMode,
                 isRecording = isRecording,
                 recordingElapsedMs = recordingElapsedMs,
                 liveAmplitude = liveAmplitude,
                 isPlaying = isPlaying,
                 isLiveReceiving = isLiveReceiving,
                 playingSenderName = playingSenderName,
-                hasAnyLink = snapshot.directMeshCount > 0 || snapshot.internetState == InternetState.ONLINE,
+                isInExternalCall = snapshot.isInExternalCall,
+                isTxBlockedByAdmin = snapshot.isTxBlockedByAdmin,
+                isGroupAdmin = snapshot.isGroupAdmin,
+                channelBusyByName = if (snapshot.isChannelBusyByOther && !isRecording) {
+                    snapshot.activeSpeakerName.ifBlank { "Teammate" }
+                } else "",
+                hasAnyLink = snapshot.hasOfflineLink || snapshot.internetState == InternetState.ONLINE,
                 onStart = onPttStart,
                 onRelease = onPttRelease,
-                onCancel = onPttCancel,
+                onToggleLatch = onToggleLatch,
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             )
 
@@ -524,19 +755,33 @@ fun RadioScreen(
 
 @Composable
 private fun PushToTalkDial(
+    talkMode: TalkMode,
     isRecording: Boolean,
     recordingElapsedMs: Long,
     liveAmplitude: Float,
     isPlaying: Boolean,
     isLiveReceiving: Boolean,
     playingSenderName: String?,
+    isInExternalCall: Boolean,
+    isTxBlockedByAdmin: Boolean,
+    isGroupAdmin: Boolean,
+    channelBusyByName: String,
     hasAnyLink: Boolean,
     onStart: () -> Unit,
     onRelease: () -> Unit,
-    onCancel: () -> Unit,
+    onToggleLatch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = RadioTheme.colors
+    val isLatch = talkMode == TalkMode.LATCH
+    val isBusyLocked = channelBusyByName.isNotBlank() && !isRecording && !isGroupAdmin
+    val canAdminOverride = channelBusyByName.isNotBlank() && !isRecording && isGroupAdmin
+    val isLockedOut = isInExternalCall || isTxBlockedByAdmin
+    val currentTalkMode by rememberUpdatedState(talkMode)
+    val currentOnStart by rememberUpdatedState(onStart)
+    val currentOnRelease by rememberUpdatedState(onRelease)
+    val currentOnToggleLatch by rememberUpdatedState(onToggleLatch)
+
     val infinite = rememberInfiniteTransition(label = "ptt_radar")
     val radarScale by infinite.animateFloat(
         initialValue = 1.0f,
@@ -564,7 +809,10 @@ private fun PushToTalkDial(
     )
     val fillColor by animateColorAsState(
         targetValue = when {
+            isLockedOut -> MaterialTheme.colorScheme.surfaceVariant
             isRecording -> colors.transmit
+            canAdminOverride -> colors.transmit
+            isBusyLocked -> colors.gateway
             isPlaying -> colors.mesh
             hasAnyLink -> colors.bridge
             else -> MaterialTheme.colorScheme.surface
@@ -573,11 +821,14 @@ private fun PushToTalkDial(
         label = "ptt_fill"
     )
     val contentTint = when {
-        isRecording || isPlaying || hasAnyLink -> Color.White
+        isLockedOut -> MaterialTheme.colorScheme.onSurfaceVariant
+        isRecording || canAdminOverride || isBusyLocked || isPlaying || hasAnyLink -> Color.White
         else -> MaterialTheme.colorScheme.onSurface
     }
     val ringColor = when {
-        isRecording -> colors.transmit
+        isLockedOut -> MaterialTheme.colorScheme.outline
+        isRecording || canAdminOverride -> colors.transmit
+        isBusyLocked -> colors.gateway
         isPlaying -> colors.mesh
         hasAnyLink -> colors.bridge.copy(alpha = 0.45f)
         else -> MaterialTheme.colorScheme.outline
@@ -598,8 +849,12 @@ private fun PushToTalkDial(
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val baseR = size.minDimension * 0.38f
 
-                if (isRecording || isPlaying) {
-                    val activeAccent = if (isRecording) colors.transmit else colors.mesh
+                if (!isInExternalCall && (isRecording || isPlaying || isBusyLocked)) {
+                    val activeAccent = when {
+                        isRecording -> colors.transmit
+                        isBusyLocked -> colors.gateway
+                        else -> colors.mesh
+                    }
                     val boost = if (isRecording) liveAmplitude * 24.dp.toPx() else 8.dp.toPx()
                     drawCircle(
                         color = activeAccent.copy(alpha = 0.16f),
@@ -642,19 +897,33 @@ private fun PushToTalkDial(
                     .semantics { contentDescription = pttCd }
                     .testTag("ptt_hold_button")
                     .pointerInput(Unit) {
-                        detectTapGestures(
-                            onPress = {
-                                onStart()
-                                val released = tryAwaitRelease()
-                                if (released) onRelease() else onCancel()
+                        // Raw pointer tracking avoids touch-slop cancellation when a thumb shifts slightly.
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (currentTalkMode == TalkMode.LATCH) {
+                                // Wait for finger lift, then toggle TX on/off
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val tracked = event.changes.firstOrNull { it.id == down.id }
+                                    if (tracked == null || !tracked.pressed) break
+                                }
+                                currentOnToggleLatch()
+                            } else {
+                                currentOnStart()
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val tracked = event.changes.firstOrNull { it.id == down.id }
+                                    if (tracked == null || !tracked.pressed) break
+                                }
+                                currentOnRelease()
                             }
-                        )
+                        }
                     },
                 shape = CircleShape,
                 color = fillColor,
                 shadowElevation = if (isRecording) 8.dp else 4.dp,
                 border = BorderStroke(
-                    width = if (hasAnyLink || isRecording || isPlaying) 0.dp else 2.dp,
+                    width = if (hasAnyLink || isRecording || isPlaying || isBusyLocked) 0.dp else 2.dp,
                     color = MaterialTheme.colorScheme.outline
                 )
             ) {
@@ -665,8 +934,13 @@ private fun PushToTalkDial(
                     ) {
                         Icon(
                             imageVector = when {
+                                isInExternalCall -> Icons.Rounded.Call
+                                isTxBlockedByAdmin -> Icons.Rounded.Lock
                                 isRecording -> Icons.Rounded.GraphicEq
+                                canAdminOverride -> Icons.Rounded.Mic
+                                isBusyLocked -> Icons.Rounded.Lock
                                 isPlaying -> Icons.AutoMirrored.Rounded.VolumeUp
+                                isLatch -> Icons.Rounded.TouchApp
                                 else -> Icons.Rounded.Mic
                             },
                             contentDescription = null,
@@ -675,9 +949,15 @@ private fun PushToTalkDial(
                         )
                         Text(
                             text = when {
+                                isInExternalCall -> "MUTED\nIN CALL"
+                                isTxBlockedByAdmin -> "MUTED\nBY ADMIN"
+                                isRecording && isLatch -> "TAP STOP\n${recordingElapsedMs / 1000L}.${(recordingElapsedMs % 1000L) / 100L}s"
                                 isRecording -> "LIVE\n${recordingElapsedMs / 1000L}.${(recordingElapsedMs % 1000L) / 100L}s"
+                                canAdminOverride -> "ADMIN\nOVERRIDE"
+                                isBusyLocked -> "WAIT\nBUSY"
                                 isLiveReceiving -> "LIVE\nHEARING"
                                 isPlaying -> "PLAYING"
+                                isLatch -> "TAP TO\nTALK"
                                 else -> "HOLD TO\nTALK"
                             },
                             style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp, lineHeight = 18.sp),
@@ -692,15 +972,24 @@ private fun PushToTalkDial(
 
         Text(
             text = when {
-                isRecording -> "Live streaming now · Teammates hear you instantly"
+                isInExternalCall -> "Audio paused during cellular or WhatsApp call"
+                isTxBlockedByAdmin -> "Group Admin muted transmit — you still hear everything live"
+                isRecording && isLatch -> "Locked live — tap button or press remote/volume to stop"
+                isRecording -> "Live streaming now · Slide thumb freely while holding"
+                canAdminOverride -> "Tap/hold to interrupt $channelBusyByName with Admin priority"
+                isBusyLocked -> "Channel locked — $channelBusyByName is speaking"
                 isLiveReceiving -> "Live voice from ${playingSenderName ?: "teammate"}"
                 isPlaying -> "Playing voice from ${playingSenderName ?: "teammate"}"
-                hasAnyLink -> "Always-on live auto-play · Nearby & internet ready"
-                else -> "Hold to talk live · Waiting for nearby or internet link"
+                isLatch -> "One tap or remote press locks mic ON until pressed again"
+                hasAnyLink -> "Equal Peer Mesh · Every phone relays automatically"
+                else -> "Waiting for nearby peers or internet · Auto-play ready"
             },
             style = MaterialTheme.typography.bodySmall,
             color = when {
-                isRecording -> colors.transmit
+                isInExternalCall -> colors.fault
+                isTxBlockedByAdmin -> colors.gateway
+                isRecording || canAdminOverride -> colors.transmit
+                isBusyLocked -> colors.gateway
                 isPlaying -> colors.mesh
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
